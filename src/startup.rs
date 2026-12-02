@@ -10,10 +10,44 @@
 //! error handling can catch), the marker stays at `wgpu-starting`, and the next start goes
 //! straight to OpenGL.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+static SUPPRESS_PANIC_DIALOG: AtomicBool = AtomicBool::new(false);
+
+pub fn suppress_panic_dialog(v: bool) {
+    SUPPRESS_PANIC_DIALOG.store(v, Ordering::SeqCst);
+}
+
+fn lock_path() -> PathBuf {
+    data_dir().join("renderer.lock")
+}
+
+/// Hold an exclusive advisory lock while DirectX/Vulkan initializes so concurrent launches
+/// do not mistake an in-progress probe for a driver crash.
+pub fn lock_wgpu_startup() -> Option<File> {
+    let _ = fs::create_dir_all(data_dir());
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path())
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
+    }
+}
+
+/// Whether another process is currently holding the Wgpu startup lock.
+pub fn is_wgpu_starting_elsewhere() -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path()) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -116,8 +150,12 @@ pub fn install_panic_hook() {
         ));
 
         // Background workers (thumbnails, encoding…) report their own errors;
-        // only a crash of the main (window) thread needs a dialog.
-        if thread == "main" && !SHOWN.swap(true, Ordering::SeqCst) {
+        // only a crash of the main (window) thread needs a dialog (unless suppressed
+        // while probing Wgpu startup for automatic OpenGL fallback).
+        if thread == "main"
+            && !SUPPRESS_PANIC_DIALOG.load(Ordering::SeqCst)
+            && !SHOWN.swap(true, Ordering::SeqCst)
+        {
             rfd::MessageDialog::new()
                 .set_title("Beez Video Studio")
                 .set_description(format!(

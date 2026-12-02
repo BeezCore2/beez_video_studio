@@ -16,6 +16,10 @@
   #define AppVersion "0.0.0"
 #endif
 
+#ifndef AppNumericVersion
+  #define AppNumericVersion AppVersion
+#endif
+
 #define AppName "Beez Video Studio"
 #define AppExe "beez_video_studio.exe"
 #define AppUrl "https://github.com/BeezCore2/beez_video_studio"
@@ -37,14 +41,14 @@ AppPublisher=Beez
 AppPublisherURL={#AppUrl}
 AppSupportURL={#AppUrl}/issues
 AppUpdatesURL={#AppUrl}/releases
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
 VersionInfoProductName={#AppName}
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+ChangesAssociations=yes
 ; 64-bit Windows 10/11 (Windows 11 on ARM runs it through x64 emulation).
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

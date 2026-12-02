@@ -585,6 +585,9 @@ fn show_in_folder(file: &Path, dir: &Path) -> std::io::Result<()> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) && self.update.busy() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.poll(&ctx);
         self.update.poll();
         self.frames.poll(&ctx);
@@ -602,19 +605,21 @@ impl eframe::App for App {
             }
         }
 
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| p.is_file())
-                .collect()
-        });
-        if !dropped.is_empty() {
-            self.player.stop();
-            self.bin.import(dropped, &ctx);
+        if !self.update.dialog_open() {
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| p.is_file())
+                    .collect()
+            });
+            if !dropped.is_empty() {
+                self.player.stop();
+                self.bin.import(dropped, &ctx);
+            }
+            self.shortcuts(&ctx);
         }
-        self.shortcuts(&ctx);
 
         let p = Palette::current(ui);
         let panel = panel_fill(ui);
@@ -645,7 +650,7 @@ impl eframe::App for App {
                         |ui| self.status_bar(ui),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.update.footer(ui, &footer);
+                        self.update.footer(ui, &footer, self.running.is_some());
                     });
                 });
             });
@@ -797,7 +802,7 @@ impl eframe::App for App {
                 }
             });
 
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        if !self.update.dialog_open() && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let rect = ctx.content_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
@@ -813,7 +818,7 @@ impl eframe::App for App {
             );
         }
 
-        self.update.dialog(&ctx);
+        self.update.dialog(&ctx, self.running.is_some());
         if let Some(t) = action {
             self.start(&ctx, t);
         }
