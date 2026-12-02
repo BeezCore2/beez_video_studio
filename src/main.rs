@@ -1,6 +1,9 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use eframe::egui;
 
 mod startup;
@@ -36,32 +39,63 @@ fn options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     }
 }
 
-/// Open the window with one graphics backend. Panics inside the backend count as failures.
-fn run(renderer: eframe::Renderer, name: &'static str) -> Result<(), String> {
+enum RunOutcome {
+    Ok,
+    InitFailed(String),
+    RuntimePanic,
+}
+
+/// Open the window with one graphics backend. Panics inside the backend before
+/// `AppCreator` runs count as initialization failures; panics afterwards are runtime
+/// application crashes handled by the panic hook.
+fn run(
+    renderer: eframe::Renderer,
+    name: &'static str,
+    startup_lock: &mut Option<std::fs::File>,
+) -> RunOutcome {
     startup::log(&format!("starting with {name}"));
-    let result = std::panic::catch_unwind(|| {
+    let initialized = Arc::new(AtomicBool::new(false));
+    let init_flag = initialized.clone();
+    if renderer == eframe::Renderer::Wgpu {
+        startup::suppress_panic_dialog(true);
+    }
+    let mut lock_in_creator = startup_lock.take();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             "Beez Video Studio",
             options(renderer),
             Box::new(move |cc| {
                 // Reaching this point means the graphics backend works on this PC.
+                init_flag.store(true, Ordering::SeqCst);
+                startup::suppress_panic_dialog(false);
                 startup::log(&format!("{name} is working"));
                 if name == "DirectX/Vulkan" {
                     startup::write_marker("wgpu-ok");
                 }
+                drop(lock_in_creator.take());
                 Ok(Box::new(ui::App::new(cc)))
             }),
         )
-    });
-    let result = match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("the graphics driver stopped unexpectedly".into()),
-    };
-    if let Err(e) = &result {
-        startup::log(&format!("{name} failed: {e}"));
+    }));
+    startup::suppress_panic_dialog(false);
+    match result {
+        Ok(Ok(())) => RunOutcome::Ok,
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            startup::log(&format!("{name} failed: {msg}"));
+            RunOutcome::InitFailed(msg)
+        }
+        Err(_) => {
+            if initialized.load(Ordering::SeqCst) {
+                startup::log(&format!("{name} panicked after startup"));
+                RunOutcome::RuntimePanic
+            } else {
+                let msg = "the graphics driver stopped unexpectedly".to_string();
+                startup::log(&format!("{name} failed: {msg}"));
+                RunOutcome::InitFailed(msg)
+            }
+        }
     }
-    result
 }
 
 /// Set when the app restarts itself with OpenGL (also lets users force OpenGL).
@@ -96,18 +130,23 @@ fn main() {
     // allows only one window event loop per process, so a restart is needed to switch.)
     let marker = startup::read_marker();
     let forced = std::env::var(RENDERER_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("gl"));
-    let use_gl = forced || marker == "gl" || marker == "wgpu-starting";
-    if marker == "wgpu-starting" {
+    let prior_wgpu_crash = marker == "wgpu-starting" && !startup::is_wgpu_starting_elsewhere();
+    let use_gl = forced || marker == "gl" || prior_wgpu_crash;
+    if prior_wgpu_crash {
         // The previous start was killed while setting up DirectX/Vulkan (a driver crash).
         startup::log("previous start crashed during DirectX/Vulkan setup; using OpenGL");
         startup::write_marker("gl");
     }
 
     if !use_gl {
+        let mut lock = startup::lock_wgpu_startup();
         startup::write_marker("wgpu-starting");
-        let Err(wgpu_error) = run(eframe::Renderer::Wgpu, "DirectX/Vulkan") else {
-            return;
+        let wgpu_error = match run(eframe::Renderer::Wgpu, "DirectX/Vulkan", &mut lock) {
+            RunOutcome::Ok => return,
+            RunOutcome::RuntimePanic => std::process::exit(1),
+            RunOutcome::InitFailed(e) => e,
         };
+        drop(lock);
         // Remember for next time, and restart with OpenGL now.
         startup::write_marker("gl");
         let restarted = std::env::current_exe().and_then(|exe| {
@@ -127,11 +166,16 @@ fn main() {
         return;
     }
 
-    if let Err(gl_error) = run(eframe::Renderer::Glow, "OpenGL") {
-        // Next time, try DirectX/Vulkan again (e.g. after a driver update).
-        startup::write_marker("");
-        let first = std::env::var(FIRST_ERROR_ENV).unwrap_or_else(|_| "not tried".into());
-        show_startup_error(&format!("• DirectX/Vulkan: {first}\n• OpenGL: {gl_error}"));
-        std::process::exit(1);
+    let mut no_lock = None;
+    match run(eframe::Renderer::Glow, "OpenGL", &mut no_lock) {
+        RunOutcome::Ok => {}
+        RunOutcome::RuntimePanic => std::process::exit(1),
+        RunOutcome::InitFailed(gl_error) => {
+            // Next time, try DirectX/Vulkan again (e.g. after a driver update).
+            startup::write_marker("");
+            let first = std::env::var(FIRST_ERROR_ENV).unwrap_or_else(|_| "not tried".into());
+            show_startup_error(&format!("• DirectX/Vulkan: {first}\n• OpenGL: {gl_error}"));
+            std::process::exit(1);
+        }
     }
 }

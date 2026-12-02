@@ -173,6 +173,18 @@ pub fn pick_folder(near: Option<&Path>) -> Option<PathBuf> {
     dlg.pick_folder()
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 /// `dir/<stem>_<suffix>.<ext>`, adding ` (2)`, ` (3)`… when the name exists on disk or is
 /// already `taken` by another file of the same batch.
 pub fn output_in(dir: &Path, input: &Path, suffix: &str, ext: &str, taken: &[PathBuf]) -> PathBuf {
@@ -182,7 +194,7 @@ pub fn output_in(dir: &Path, input: &Path, suffix: &str, ext: &str, taken: &[Pat
         .unwrap_or("output".into());
     let mut p = dir.join(format!("{stem}_{suffix}.{ext}"));
     let mut n = 2;
-    while p.exists() || p == input || taken.contains(&p) {
+    while p.exists() || same_path(&p, input) || taken.iter().any(|t| same_path(&p, t)) {
         p = dir.join(format!("{stem}_{suffix} ({n}).{ext}"));
         n += 1;
     }
@@ -258,6 +270,33 @@ pub fn same_ext_or(info: &MediaInfo, fallback: &str) -> String {
     match crate::video::codec::Container::from_ext(&ext) {
         Some(c) => c.ext().to_string(),
         None => fallback.to_string(),
+    }
+}
+
+/// Extension for lossless stream-copy output: keeps the source container if we can write it
+/// and it accepts the source's streams; otherwise MP4 if it accepts them, else MKV.
+pub fn stream_copy_ext(info: &MediaInfo) -> String {
+    use crate::video::codec::Container;
+    let accepts_all = |c: Container| {
+        info.video
+            .as_ref()
+            .is_none_or(|v| c.accepts_video(&v.codec))
+            && info.audio.iter().all(|a| c.accepts_audio(&a.codec))
+    };
+    let ext = info
+        .path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if let Some(c) = Container::from_ext(&ext)
+        && accepts_all(c)
+    {
+        return c.ext().to_string();
+    }
+    if accepts_all(Container::Mp4) {
+        "mp4".into()
+    } else {
+        "mkv".into()
     }
 }
 
@@ -495,17 +534,18 @@ pub fn range_summary(ui: &mut egui::Ui, clip: &Clip) {
         .inner_margin(10)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "{}  →  {}",
                         fmt_time(clip.range_in, true),
                         fmt_time(clip.range_out, true)
                     ))
-                    .monospace(),
+                    .monospace()
+                    .size(12.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(strong(fmt_time(clip.range_out - clip.range_in, true)));
+                    ui.label(strong(fmt_time(clip.range_out - clip.range_in, true)).size(12.5));
                 });
             });
             caption(
@@ -539,6 +579,14 @@ mod tests {
             output_in(&dir, &input, "small", "mp4", &taken),
             dir.join("clip_small (3).mp4")
         );
+        #[cfg(windows)]
+        {
+            let upper_taken = [dir.join("CLIP_SMALL (2).MP4")];
+            assert_eq!(
+                output_in(&dir, &input, "small", "mp4", &upper_taken),
+                dir.join("clip_small (3).mp4")
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

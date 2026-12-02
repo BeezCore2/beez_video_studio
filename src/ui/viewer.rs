@@ -49,13 +49,16 @@ impl Viewer {
         let info = clip.info();
         match info {
             Some(i) if i.has_video() => {
-                if player.is_playing(&path)
-                    && let Some(tex) = &player.texture
-                {
+                if let Some(tex) = player.texture_for(&path) {
                     paint_texture(ui.painter(), tex, screen, view);
                 } else {
                     let ctx = ui.ctx().clone();
-                    let tex = frames.get(&ctx, &path, clip.playhead, VIEW_WIDTH).cloned();
+                    let grab_t = if i.duration > 0.0 {
+                        clip.playhead.min((i.duration - clip.frame_len()).max(0.0))
+                    } else {
+                        clip.playhead.max(0.0)
+                    };
+                    let tex = frames.get(&ctx, &path, grab_t, VIEW_WIDTH).cloned();
                     match (tex, &self.last) {
                         (Some(t), _) => {
                             paint_texture(ui.painter(), &t, screen, view);
@@ -65,41 +68,55 @@ impl Viewer {
                             paint_texture(ui.painter(), lt, screen, view);
                         }
                         _ => {
-                            paint_placeholder(ui, screen, frames.failed(&path));
+                            paint_placeholder(
+                                ui,
+                                screen,
+                                frames.failed_at(&path, grab_t, VIEW_WIDTH),
+                            );
                         }
                     }
                 }
             }
             Some(_) => {
-                ui.painter().text(
-                    screen.center() - Vec2::new(0.0, 14.0),
+                let sp = ui.painter_at(screen);
+                sp.text(
+                    screen.center() - Vec2::new(0.0, 18.0),
                     Align2::CENTER_CENTER,
                     I_AUDIO,
                     FontId::proportional(40.0),
                     p.accent,
                 );
-                ui.painter().text(
-                    screen.center() + Vec2::new(0.0, 26.0),
-                    Align2::CENTER_CENTER,
+                let g = sp.layout(
                     file_name(&path),
                     FontId::proportional(14.0),
+                    Color32::from_gray(200),
+                    (screen.width() - 32.0).max(60.0),
+                );
+                sp.galley(
+                    egui::pos2(
+                        screen.center().x - g.size().x / 2.0,
+                        screen.center().y + 12.0,
+                    ),
+                    g,
                     Color32::from_gray(200),
                 );
             }
             None => {
+                let sp = ui.painter_at(screen);
                 let msg = clip.src.error.clone().unwrap_or_else(|| "Reading…".into());
-                ui.painter().text(
-                    screen.center(),
-                    Align2::CENTER_CENTER,
+                let g = sp.layout(
                     msg,
                     FontId::proportional(14.0),
                     Color32::from_gray(200),
+                    (screen.width() - 32.0).max(60.0),
                 );
+                sp.galley(screen.center() - g.size() / 2.0, g, Color32::from_gray(200));
             }
         }
 
         // Transport.
         let dur = clip.duration();
+        let has_media = info.is_some();
         let has_video = info.is_some_and(|i| i.has_video());
         let playing = player.is_playing(&path);
         ui.add_space(6.0);
@@ -116,19 +133,20 @@ impl Viewer {
                     .monospace()
                     .color(p.text2),
             );
-            let w = 5.0 * 36.0 + 4.0 * 6.0;
-            ui.add_space(((ui.available_width() - w) / 2.0 - 150.0).max(8.0));
+            let buttons_w = 4.0 * 30.0 + 34.0 + 4.0 * 8.0;
+            let spare = (ui.available_width() - buttons_w).max(0.0);
+            ui.add_space((spare * 0.35).clamp(4.0, 80.0));
             let step = clip.frame_len();
-            if icon_button(ui, has_video, I_PREV, "Go to In point (Home)") {
+            if icon_button(ui, has_media, I_PREV, "Go to In point (Home)") {
                 action = Some(Transport::Seek(clip.range_in));
             }
-            if icon_button(ui, has_video, I_LEFT, "Previous frame (←)") {
+            if icon_button(ui, has_media, I_LEFT, "Previous frame (←)") {
                 action = Some(Transport::Seek(clip.playhead - step));
             }
             let (icon, tip) = if playing {
                 (I_PAUSE, "Pause (Space)")
             } else {
-                (I_PLAY, "Play preview (Space)")
+                (I_PLAY, "Play preview without sound (Space)")
             };
             let play = egui::Button::new(RichText::new(icon).size(16.0).color(p.on_accent))
                 .fill(p.accent)
@@ -137,15 +155,17 @@ impl Viewer {
             if ui.add_enabled(has_video, play).on_hover_text(tip).clicked() {
                 action = Some(Transport::TogglePlay);
             }
-            if icon_button(ui, has_video, I_RIGHT, "Next frame (→)") {
+            if icon_button(ui, has_media, I_RIGHT, "Next frame (→)") {
                 action = Some(Transport::Seek(clip.playhead + step));
             }
-            if icon_button(ui, has_video, I_NEXT, "Go to Out point (End)") {
+            if icon_button(ui, has_media, I_NEXT, "Go to Out point (End)") {
                 action = Some(Transport::Seek(clip.range_out));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                caption(ui, "Preview plays without sound");
-            });
+            if ui.available_width() >= 180.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    caption(ui, "Preview plays without sound");
+                });
+            }
         });
         action
     }

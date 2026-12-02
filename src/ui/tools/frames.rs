@@ -118,10 +118,26 @@ impl FramesState {
         });
 
         ui.add_space(8.0);
-        if action_button(ui, true, &labeled(I_SAVE, "Save images…")) {
+        let dur_known = info.duration > 0.0;
+        let needs_dur = matches!(self.kind, Kind::Count | Kind::Sheet);
+        if needs_dur && !dur_known {
+            error_note(ui, "This video's length is unknown.");
+        }
+        let btn_label = match self.kind {
+            Kind::Single | Kind::Sheet => "Save image…",
+            Kind::Every | Kind::Count => "Save images…",
+        };
+        if action_button(ui, !needs_dur || dur_known, &labeled(I_SAVE, btn_label)) {
             let ext = self.format.ext();
             let mode = match self.kind {
-                Kind::Single => Mode::Single(clip.playhead.min(dur - 0.05).max(0.0)),
+                Kind::Single => {
+                    let t = if info.duration > 0.0 {
+                        clip.playhead.min((info.duration - 0.001).max(0.0))
+                    } else {
+                        clip.playhead.max(0.0)
+                    };
+                    Mode::Single(t)
+                }
                 Kind::Every => Mode::Every(self.every),
                 Kind::Count => Mode::Count(self.count),
                 Kind::Sheet => Mode::Sheet {
@@ -139,11 +155,12 @@ impl FramesState {
                 Kind::Sheet => save_as(Some(&info.path), "contact_sheet", ext)?,
                 Kind::Every | Kind::Count => {
                     let dir = pick_folder(Some(&info.path))?;
-                    let stem = info
+                    let base = info
                         .path
                         .file_stem()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or("frame".into());
+                    let stem = unique_series_stem(&dir, &base, ext);
                     dir.join(format!("{stem}.{ext}"))
                 }
             };
@@ -153,5 +170,42 @@ impl FramesState {
             );
         }
         None
+    }
+}
+
+fn unique_series_stem(dir: &std::path::Path, base: &str, ext: &str) -> String {
+    let existing: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let suffix = format!(".{ext}");
+    let collides = |stem: &str| {
+        let prefix = format!("{stem}_");
+        existing.iter().any(|name| {
+            #[cfg(windows)]
+            {
+                let nl = name.to_ascii_lowercase();
+                nl.starts_with(&prefix.to_ascii_lowercase())
+                    && nl.ends_with(&suffix.to_ascii_lowercase())
+            }
+            #[cfg(not(windows))]
+            {
+                name.starts_with(&prefix) && name.ends_with(&suffix)
+            }
+        })
+    };
+    if !collides(base) {
+        return base.to_string();
+    }
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("{base} ({n})");
+        if !collides(&candidate) {
+            return candidate;
+        }
+        n += 1;
     }
 }

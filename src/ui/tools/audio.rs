@@ -5,7 +5,6 @@ use eframe::egui;
 use super::*;
 use crate::ui::media::{AUDIO_EXT, Source, VIDEO_EXT, pick_file};
 use crate::video::audio::{self, Format, LOUDNESS, MusicMode};
-use crate::video::codec::Container;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -52,9 +51,7 @@ fn same_kind_ext(info: &MediaInfo) -> String {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     if info.has_video() {
-        Container::from_ext(&src)
-            .map(|c| c.ext().to_string())
-            .unwrap_or_else(|| "mp4".into())
+        stream_copy_ext(info)
     } else if audio::codec_for_ext(&info.path).is_some() {
         src
     } else {
@@ -175,12 +172,14 @@ impl AudioState {
                     "Change",
                     "+6 dB ≈ twice as loud. Boosts are limited so they don't distort.",
                     |ui| {
-                        ui.spacing_mut().slider_width = ui.available_width() - 80.0;
-                        ui.add(
-                            egui::Slider::new(&mut self.db, -20.0..=20.0)
-                                .suffix(" dB")
-                                .step_by(0.5),
-                        );
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(80.0);
+                            ui.add(
+                                egui::Slider::new(&mut self.db, -20.0..=20.0)
+                                    .suffix(" dB")
+                                    .step_by(0.5),
+                            );
+                        });
                     },
                 );
             }
@@ -190,6 +189,9 @@ impl AudioState {
                         (Some(p), Some(i)) => {
                             ui.label(strong(file_name(p)));
                             caption(ui, &i.summary());
+                            if !i.has_audio() {
+                                error_note(ui, "This file has no audio.");
+                            }
                         }
                         (Some(p), None) => {
                             ui.label(file_name(p));
@@ -227,11 +229,14 @@ impl AudioState {
                         "Music volume",
                         "The music repeats if it is shorter than the video.",
                         |ui| {
-                            ui.spacing_mut().slider_width = ui.available_width() - 70.0;
-                            ui.add(
-                                egui::Slider::new(&mut self.music_volume, 0.05..=1.5)
-                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                            );
+                            ui.scope(|ui| {
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 70.0).max(80.0);
+                                ui.add(
+                                    egui::Slider::new(&mut self.music_volume, 0.05..=1.5)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                                );
+                            });
                         },
                     );
                 } else {

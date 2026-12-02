@@ -42,10 +42,12 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("${{ github.ref_type }}" -eq "tag" -and "v$version" -ne "${{ github.ref_name }}") {
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag" -and "v$version" -ne "${{ github.ref_name }}") {
             throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
           }
+          $numericVersion = ($version -split '[-+]')[0]
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "NUMERIC_VERSION=$numericVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Test
         run: cargo test --release
@@ -76,7 +78,7 @@ jobs:
         shell: pwsh
         run: |
           # No installer/ffmpeg folder yet: the app downloads FFmpeg on first start.
-          & $env:ISCC "/DAppVersion=$env:VERSION" installer/beezvideo.iss
+          & $env:ISCC "/DAppVersion=$env:VERSION" "/DAppNumericVersion=$env:NUMERIC_VERSION" installer/beezvideo.iss
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
           "SETUP=dist/Beez-Video-Studio-Setup-v$env:VERSION.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -101,7 +103,7 @@ jobs:
       - name: Build standalone installer
         shell: pwsh
         run: |
-          & $env:ISCC "/DAppVersion=$env:VERSION" installer/beezvideo.iss
+          & $env:ISCC "/DAppVersion=$env:VERSION" "/DAppNumericVersion=$env:NUMERIC_VERSION" installer/beezvideo.iss
           if ($LASTEXITCODE -ne 0) { throw "Standalone installer build failed" }
           "SETUP_FULL=dist/Beez-Video-Studio-Setup-v$env:VERSION-Standalone.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -116,7 +118,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -138,5 +140,7 @@ jobs:
           - **Already installed?** The app updates itself: open it and click **Update now**.
 
           "@
-          gh release create $tag @files --title "Beez Video Studio $tag" --notes "$notes" --generate-notes
+          $extra = @()
+          if ($env:VERSION -match '-') { $extra += '--prerelease' }
+          gh release create $tag @files --title "Beez Video Studio $tag" --notes "$notes" --generate-notes @extra
           if ($LASTEXITCODE -ne 0) { throw "Release failed" }

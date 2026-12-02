@@ -166,6 +166,9 @@ fn video_filters(
     {
         f.push(format!("fps={max}"));
     }
+    if !f.iter().any(|flt| flt.starts_with("scale=")) && (w % 2 != 0 || h % 2 != 0) {
+        f.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+    }
     f
 }
 
@@ -233,7 +236,7 @@ fn video_args(
     let backend = codec.resolve(opts.backend, caps);
     let filters = video_filters(info, opts, codec, video_bps);
     let mut video = Args::new();
-    video.pair("-map", "0:v:0");
+    video.pair("-map", "0:V:0");
     if !filters.is_empty() {
         video.pair("-vf", filters.join(","));
     }
@@ -336,7 +339,27 @@ pub fn build(info: &MediaInfo, out: &Path, opts: &Options, caps: &Caps) -> Resul
     };
 
     let (video, encoder) = video_args(info, opts, caps, rate, video_bps);
-    let mut job = Job::new(Output::File(out.to_path_buf()), "Compressed");
+    let two_pass = video_bps.is_some() && codec.two_pass(backend);
+    let pass_dir = if two_pass {
+        codec.pass_dir(&temp_prefix("2pass").to_string_lossy())
+    } else {
+        None
+    };
+    let abs_in;
+    let in_path: &Path = if pass_dir.is_some() {
+        abs_in = std::path::absolute(&info.path).unwrap_or_else(|_| info.path.clone());
+        &abs_in
+    } else {
+        &info.path
+    };
+    let abs_out;
+    let out_path: &Path = if pass_dir.is_some() {
+        abs_out = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+        &abs_out
+    } else {
+        out
+    };
+    let mut job = Job::new(Output::File(out_path.to_path_buf()), "Compressed");
     job.source_size = Some(info.size);
 
     let stage = match video_bps {
@@ -345,7 +368,7 @@ pub fn build(info: &MediaInfo, out: &Path, opts: &Options, caps: &Caps) -> Resul
     };
 
     let main = |extra: Args| {
-        let mut a = input(&info.path);
+        let mut a = input(in_path);
         a.extend(video.clone()).extend(extra);
         merge_x265_params(&mut a);
         a.extend(audio.clone());
@@ -354,10 +377,10 @@ pub fn build(info: &MediaInfo, out: &Path, opts: &Options, caps: &Caps) -> Resul
         a
     };
 
-    if video_bps.is_some() && codec.two_pass(backend) {
+    if two_pass {
         let log = temp_prefix("2pass");
         let log_s = log.to_string_lossy().into_owned();
-        let mut first = input(&info.path);
+        let mut first = input(in_path);
         first
             .extend(video.clone())
             .extend(codec.pass_args(1, &log_s));

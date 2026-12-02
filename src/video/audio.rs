@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 
 use super::codec::{Args, AudioCodec};
 use super::compress::input;
-use super::edit::container_for;
+use super::edit::{container_for, mux_args_for};
 use super::ffmpeg::{self, Span};
 use super::job::{self, Job, Output, Pass};
 use super::probe::MediaInfo;
@@ -90,7 +90,9 @@ pub fn original_ext(codec: &str) -> &'static str {
         "flac" => "flac",
         "ac3" => "ac3",
         "eac3" => "eac3",
-        c if c.starts_with("pcm_") => "wav",
+        "pcm_u8" | "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_f32le" | "pcm_f64le"
+        | "pcm_alaw" | "pcm_mulaw" => "wav",
+        c if c.starts_with("pcm_") && c.ends_with("be") => "aiff",
         _ => "mka",
     }
 }
@@ -156,11 +158,10 @@ pub fn build_remove(info: &MediaInfo, out: &Path) -> Result<Job> {
     if !info.has_video() {
         bail!("This file has no video, so removing the audio would leave nothing.");
     }
-    let c = container_for(out);
     let mut a = input(&info.path);
-    a.pair("-map", "0:v:0").pair("-c:v", "copy").push("-an");
+    a.pair("-map", "0:V:0").pair("-c:v", "copy").push("-an");
     let codec = info.video.as_ref().map(|v| v.codec.clone());
-    a.extend(c.mux_args(codec.as_deref()));
+    a.extend(mux_args_for(out, codec.as_deref()));
     let job = Job::new(Output::File(out.to_path_buf()), "Saved");
     Ok(job.pass(Pass::new(
         a,
@@ -172,17 +173,17 @@ pub fn build_remove(info: &MediaInfo, out: &Path) -> Result<Job> {
 /// Video copied (if any), audio re-encoded through `filter` in the format `out` implies.
 fn filtered_audio(info: &MediaInfo, out: &Path, filter: &str) -> Args {
     let mut a = input(&info.path);
-    let (codec, container) = match codec_for_ext(out) {
-        Some(c) if !info.has_video() => (c, None),
+    let (codec, copy_video) = match codec_for_ext(out) {
+        Some(c) if !info.has_video() => (c, false),
         _ => {
             let c = container_for(out);
-            (c.default_audio(), Some(c))
+            (c.default_audio(), info.has_video())
         }
     };
-    if let Some(c) = container {
-        a.pair("-map", "0:v:0?").pair("-c:v", "copy");
+    if copy_video {
+        a.pair("-map", "0:V:0?").pair("-c:v", "copy");
         let vcodec = info.video.as_ref().map(|v| v.codec.clone());
-        a.extend(c.mux_args(vcodec.as_deref()));
+        a.extend(mux_args_for(out, vcodec.as_deref()));
     } else {
         a.push("-vn");
     }
@@ -246,13 +247,19 @@ pub fn parse_loudness(log: &str) -> Result<Loudness> {
             .get(k)
             .and_then(|x| x.as_str())
             .with_context(|| format!("Missing {k}"))?;
-        // Silence measures as "-inf".
-        if s.contains("inf") {
+        let lower = s.trim().to_ascii_lowercase();
+        // Silence measures as "-inf" / "inf" / "nan".
+        if lower.contains("inf") || lower.contains("nan") {
             bail!("The audio is silent, so it cannot be normalized.");
         }
-        s.trim()
+        let val: f64 = s
+            .trim()
             .parse()
-            .with_context(|| format!("Bad value for {k}: {s}"))
+            .with_context(|| format!("Bad value for {k}: {s}"))?;
+        if !val.is_finite() {
+            bail!("The audio is silent, so it cannot be normalized.");
+        }
+        Ok(val)
     };
     Ok(Loudness {
         input_i: num("input_i")?,
@@ -272,11 +279,11 @@ pub fn loudnorm_pass2(target: f64, tp: f64, m: &Loudness, sample_rate: u32) -> S
     format!(
         "{}:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true:print_format=none,aresample={}",
         loudnorm(target, tp),
-        m.input_i,
-        m.input_tp,
-        m.input_lra,
-        m.input_thresh,
-        m.offset,
+        m.input_i.clamp(-99.0, 0.0),
+        m.input_tp.clamp(-99.0, 99.0),
+        m.input_lra.clamp(0.0, 99.0),
+        m.input_thresh.clamp(-99.0, 0.0),
+        m.offset.clamp(-99.0, 99.0),
         // loudnorm works at 192 kHz internally: return to the source rate.
         sample_rate.clamp(8000, 96000)
     )
@@ -350,7 +357,7 @@ pub fn build_music(
         a.pair("-stream_loop", "-1");
     }
     a.push("-i").push(&music.path);
-    a.pair("-map", "0:v:0").pair("-c:v", "copy");
+    a.pair("-map", "0:V:0").pair("-c:v", "copy");
     let fix = codec.filter().map(|f| format!(",{f}")).unwrap_or_default();
     match mode {
         MusicMode::Mix { music_volume } if mix => {
@@ -374,7 +381,7 @@ pub fn build_music(
     }
     a.extend(codec.args(192));
     let vcodec = info.video.as_ref().map(|v| v.codec.clone());
-    a.extend(c.mux_args(vcodec.as_deref()));
+    a.extend(mux_args_for(out, vcodec.as_deref()));
     let job = Job::new(Output::File(out.to_path_buf()), "Saved");
     let stage = if mix {
         "Mixing audio"

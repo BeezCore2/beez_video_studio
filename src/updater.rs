@@ -13,8 +13,10 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use self_update::backends::github::Update;
+use self_update::update::UpdateStrategy;
+use self_update::version::bump_is_greater;
 
 pub const REPO_OWNER: &str = "BeezCore2";
 pub const REPO_NAME: &str = "beez_video_studio";
@@ -27,6 +29,7 @@ pub const DISABLE_ENV: &str = "BEEZVIDEO_NO_UPDATE_CHECK";
 #[derive(Clone, Debug)]
 pub struct Available {
     pub version: String,
+    pub tag: String,
     pub notes_url: String,
 }
 
@@ -40,6 +43,7 @@ fn updater(timeout_secs: u64) -> Result<Update> {
         .repo_name(REPO_NAME)
         .bin_name(BIN_NAME)
         .current_version(CURRENT_VERSION)
+        .update_strategy(UpdateStrategy::Latest)
         .timeout(Duration::from_secs(timeout_secs))
         .show_download_progress(false)
         .show_output(false)
@@ -50,23 +54,65 @@ fn updater(timeout_secs: u64) -> Result<Update> {
 
 /// Ask GitHub whether a newer release exists. `Ok(None)` = already up to date.
 pub fn check() -> Result<Option<Available>> {
-    let release = updater(10)?
-        .is_update_available()
+    let u = updater(10)?;
+    let target = self_update::get_target();
+    let allow_pre = CURRENT_VERSION.contains('-');
+    let newer = u
+        .get_newer_releases()
         .context("Could not reach GitHub to check for updates")?;
-    Ok(release.map(|r| Available {
-        version: r.version().trim_start_matches('v').to_string(),
-        notes_url: r
-            .release_notes_url()
-            .map(str::to_string)
-            .unwrap_or_else(releases_page),
+    let mut best: Option<self_update::update::Release> = None;
+    for r in newer.into_vec() {
+        let ver = r.version().trim_start_matches('v');
+        if !allow_pre && ver.contains('-') {
+            continue;
+        }
+        if r.asset_for(target, None).is_none() {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some(prev) => {
+                bump_is_greater(prev.version().trim_start_matches('v'), ver).unwrap_or(false)
+            }
+        };
+        if replace {
+            best = Some(r);
+        }
+    }
+    Ok(best.map(|r| {
+        let version = r.version().trim_start_matches('v').to_string();
+        let tag = format!("v{version}");
+        Available {
+            version,
+            tag,
+            notes_url: r
+                .release_notes_url()
+                .map(str::to_string)
+                .unwrap_or_else(releases_page),
+        }
     }))
 }
 
-/// Download the newest release and replace the running executable. Returns the new version.
-pub fn install() -> Result<String> {
-    let status = updater(120)?
+/// Download the selected release tag and replace the running executable. Returns the new version.
+pub fn install(target_tag: &str) -> Result<String> {
+    let status = Update::configure()
+        .repo_owner(REPO_OWNER)
+        .repo_name(REPO_NAME)
+        .bin_name(BIN_NAME)
+        .current_version(CURRENT_VERSION)
+        .update_strategy(UpdateStrategy::Latest)
+        .release_tag(target_tag)
+        .timeout(Duration::from_secs(120))
+        .show_download_progress(false)
+        .show_output(false)
+        .no_confirm(true)
+        .build()
+        .context("Could not set up the updater")?
         .update()
         .context("The update could not be installed")?;
+    if !status.is_updated() {
+        bail!("No newer release was available to install.");
+    }
     Ok(status.version().trim_start_matches('v').to_string())
 }
 
@@ -74,6 +120,8 @@ pub fn install() -> Result<String> {
 pub fn relaunch() -> Result<()> {
     let exe = std::env::current_exe().context("Could not find the app's location")?;
     std::process::Command::new(exe)
+        .env_remove("BEEZVIDEO_RENDERER")
+        .env_remove("BEEZVIDEO_FIRST_RENDERER_ERROR")
         .spawn()
         .context("Could not restart the app")?;
     Ok(())

@@ -30,13 +30,20 @@ impl SpeedState {
             });
         }
         ui.add_space(4.0);
-        ui.spacing_mut().slider_width = ui.available_width() - 70.0;
-        ui.add(
-            egui::Slider::new(&mut o.factor, 0.1..=16.0)
-                .logarithmic(true)
-                .suffix("×")
-                .max_decimals(2),
-        );
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
+            if ui
+                .add(
+                    egui::Slider::new(&mut o.factor, 0.1..=16.0)
+                        .logarithmic(true)
+                        .suffix("×")
+                        .max_decimals(2),
+                )
+                .changed()
+            {
+                o.factor = (o.factor * 100.0).round() / 100.0;
+            }
+        });
         hint(
             ui,
             I_CLOCK,
@@ -47,15 +54,21 @@ impl SpeedState {
             ),
         );
 
+        let effective_mute = info.has_video() && o.mute;
         if info.has_audio() {
             group(ui, "Audio");
-            ui.checkbox(&mut o.keep_pitch, "Keep natural pitch");
-            ui.checkbox(&mut o.mute, "Mute");
+            ui.add_enabled_ui(!effective_mute, |ui| {
+                ui.checkbox(&mut o.keep_pitch, "Keep natural pitch");
+            });
+            if info.has_video() {
+                ui.checkbox(&mut o.mute, "Mute");
+            }
             ui.add_space(6.0);
         }
         if info.has_video() {
+            let codec = edit::reencode_codec(&info, edit::container_for(&info.path));
             field(ui, "Encoder", "", |ui| {
-                backend_combo(ui, "s_backend", &mut o.backend, VideoCodec::H264, cx.caps)
+                backend_combo(ui, "s_backend", &mut o.backend, codec, cx.caps)
             });
         }
 
@@ -63,8 +76,17 @@ impl SpeedState {
         let ok = (o.factor - 1.0).abs() > 1e-6;
         if action_button(ui, ok, &labeled(I_SAVE, "Save…")) {
             let ext = same_ext_or(&info, if info.has_video() { "mp4" } else { "m4a" });
-            let out = save_as(Some(&info.path), &format!("{}x", o.factor), &ext)?;
-            return job_task("Changing speed", edit::build_speed(&info, &out, o, cx.caps));
+            let out = save_as(
+                Some(&info.path),
+                &format!("{}x", edit::fmt_speed(o.factor)),
+                &ext,
+            )?;
+            let mut opts = o.clone();
+            opts.mute = effective_mute;
+            return job_task(
+                "Changing speed",
+                edit::build_speed(&info, &out, &opts, cx.caps),
+            );
         }
         None
     }

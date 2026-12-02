@@ -63,7 +63,7 @@ pub fn build(info: &MediaInfo, out: &Path, mode: Mode, format: ImageFormat) -> R
             }
             a.pair("-ss", format!("{:.3}", t.max(0.0)));
             a.push("-i").push(&info.path);
-            a.pair("-map", "0:v:0")
+            a.pair("-map", "0:V:0")
                 .pair("-frames:v", "1")
                 .pair("-update", "1");
             a.extend(format.args());
@@ -78,11 +78,13 @@ pub fn build(info: &MediaInfo, out: &Path, mode: Mode, format: ImageFormat) -> R
             if dur <= 0.0 {
                 bail!("The video's length is unknown.");
             }
-            let n = (cols * rows).max(1);
+            let cols = cols.max(1);
+            let rows = rows.max(1);
+            let n = cols * rows;
             // Sample slightly more often than n per duration so the grid is always full.
             let rate = n as f64 * 1.02 / dur;
             let (w, _) = v.display_size();
-            let tw = width.min(w.max(16));
+            let tw = width.max(16).min(w.max(16));
             a.push("-i").push(&info.path);
             a.pair(
                 "-vf",
@@ -90,7 +92,7 @@ pub fn build(info: &MediaInfo, out: &Path, mode: Mode, format: ImageFormat) -> R
                     "fps={rate:.6},scale={tw}:-2:flags=lanczos,tile={cols}x{rows}:padding=6:margin=6:color=white"
                 ),
             );
-            a.pair("-map", "0:v:0")
+            a.pair("-map", "0:V:0")
                 .pair("-frames:v", "1")
                 .pair("-update", "1");
             a.extend(format.args());
@@ -114,9 +116,13 @@ pub fn build(info: &MediaInfo, out: &Path, mode: Mode, format: ImageFormat) -> R
             a.pair("-frames:v", n.to_string());
         }
     }
-    a.pair("-map", "0:v:0");
+    a.pair("-map", "0:V:0");
     a.extend(format.args());
-    let dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
     let stem = out
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())

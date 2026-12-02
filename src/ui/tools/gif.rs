@@ -24,17 +24,28 @@ impl GifState {
         let webp_ok =
             cx.caps.encoders.is_empty() || cx.caps.has("libwebp") || cx.caps.has("libwebp_anim");
         let o = &mut self.o;
+        if !webp_ok && o.format == AnimFormat::WebP {
+            o.format = AnimFormat::Gif;
+        }
         field(
             ui,
             "Format",
             "WebP is usually 3–5× smaller than GIF, with more colours.",
             |ui| {
-                ui.add_enabled_ui(webp_ok, |ui| {
-                    segmented(
-                        ui,
-                        &mut o.format,
-                        &[(AnimFormat::Gif, "GIF"), (AnimFormat::WebP, "WebP")],
-                    );
+                let gap = ui.spacing().item_spacing.x;
+                let w = ((ui.available_width() - gap) / 2.0).floor();
+                ui.horizontal(|ui| {
+                    if toggle(ui, o.format == AnimFormat::Gif, "GIF", w) {
+                        o.format = AnimFormat::Gif;
+                    }
+                    ui.add_enabled_ui(webp_ok, |ui| {
+                        let clicked = toggle(ui, o.format == AnimFormat::WebP, "WebP", w);
+                        if clicked && webp_ok {
+                            o.format = AnimFormat::WebP;
+                        }
+                    })
+                    .response
+                    .on_disabled_hover_text("WebP encoding is not available in this FFmpeg build");
                 });
             },
         );
@@ -77,16 +88,20 @@ impl GifState {
         match o.format {
             AnimFormat::Gif => {
                 field(ui, "Colours", "Fewer colours, smaller file.", |ui| {
-                    ui.spacing_mut().slider_width = ui.available_width() - 60.0;
-                    ui.add(egui::Slider::new(&mut o.colors, 16..=256));
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
+                        ui.add(egui::Slider::new(&mut o.colors, 16..=256));
+                    });
                 });
                 ui.checkbox(&mut o.dither, "Smooth gradients (dithering)");
                 ui.add_space(6.0);
             }
             AnimFormat::WebP => {
                 field(ui, "Quality", "", |ui| {
-                    ui.spacing_mut().slider_width = ui.available_width() - 60.0;
-                    ui.add(egui::Slider::new(&mut o.quality, 30..=100));
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = (ui.available_width() - 60.0).max(80.0);
+                        ui.add(egui::Slider::new(&mut o.quality, 30..=100));
+                    });
                 });
             }
         }

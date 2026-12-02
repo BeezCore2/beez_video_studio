@@ -4,15 +4,18 @@
 //! renamed when every pass succeeded. So a cancelled or failed job never leaves a broken
 //! file behind, and the destination may even be the source file itself.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 
 use super::codec::{Args, null_output};
 use super::ffmpeg::{self, Span};
 use super::human_size;
-use super::progress::Progress;
+use super::progress::{Cancelled, Progress};
 
 /// Where a pass writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,11 +124,9 @@ pub fn temp_path(out: &Path) -> PathBuf {
 
 /// A unique prefix in the temp folder for two-pass statistics files.
 pub fn temp_prefix(tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("beez-{tag}-{}-{nanos}", std::process::id()))
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("beez-{tag}-{}-{seq}-", std::process::id()))
 }
 
 /// Delete a temp path; a path ending in `*` deletes every file starting with that prefix.
@@ -210,8 +211,40 @@ pub fn execute(job: Job, progress: &Progress) -> Result<String> {
     execute_in(job, progress, 0.0, 1.0)
 }
 
+struct TempCleanup<'a>(&'a [PathBuf]);
+
+impl Drop for TempCleanup<'_> {
+    fn drop(&mut self) {
+        for t in self.0 {
+            remove_temp(t);
+        }
+    }
+}
+
+fn series_mtimes(dir: &Path, pattern: &str) -> HashMap<PathBuf, Option<SystemTime>> {
+    series_files(dir, pattern)
+        .into_iter()
+        .map(|p| {
+            let mtime = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+            (p, mtime)
+        })
+        .collect()
+}
+
+/// Escape literal `%` in a directory path so FFmpeg's image2 muxer only treats `%04d` in
+/// the pattern as a sequence placeholder.
+fn series_output_arg(dir: &Path, pattern: &str) -> PathBuf {
+    let escaped = dir.to_string_lossy().replace('%', "%%");
+    if escaped.is_empty() {
+        PathBuf::from(pattern)
+    } else {
+        PathBuf::from(escaped).join(pattern)
+    }
+}
+
 /// [`execute`] filling only `from..to` of the progress bar (after an analysis step).
 pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<String> {
+    let _cleanup = TempCleanup(&job.temp);
     if job.passes.is_empty() {
         bail!("Nothing to do");
     }
@@ -223,12 +256,19 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
                 fs::create_dir_all(dir)
                     .with_context(|| format!("Could not create {}", dir.display()))?;
             }
-            (Some(temp_path(out)), Vec::new())
+            (Some(temp_path(out)), HashMap::new())
         }
         Output::Series { dir, pattern } => {
-            fs::create_dir_all(dir)
-                .with_context(|| format!("Could not create {}", dir.display()))?;
-            (None, series_files(dir, pattern))
+            let effective_dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir.as_path()
+            };
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(effective_dir)
+                    .with_context(|| format!("Could not create {}", effective_dir.display()))?;
+            }
+            (None, series_mtimes(effective_dir, pattern))
         }
     };
 
@@ -250,10 +290,15 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
             }
             Target::Main => match (&job.output, &temp_out) {
                 (Output::File(_), Some(t)) => {
-                    args.push(t.clone());
+                    let out_arg = if pass.cwd.is_some() {
+                        std::path::absolute(t).unwrap_or_else(|_| t.clone())
+                    } else {
+                        t.clone()
+                    };
+                    args.push(out_arg);
                 }
                 (Output::Series { dir, pattern }, _) => {
-                    args.push(dir.join(pattern));
+                    args.push(series_output_arg(dir, pattern));
                 }
                 _ => {}
             },
@@ -277,10 +322,6 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
         at += span_len;
     }
 
-    for t in &job.temp {
-        remove_temp(t);
-    }
-
     match (&job.output, result) {
         (Output::File(_), Err(e)) => {
             if let Some(t) = &temp_out {
@@ -289,8 +330,13 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
             Err(e)
         }
         (Output::Series { dir, pattern }, Err(e)) => {
-            for f in series_files(dir, pattern) {
-                if !before.contains(&f) {
+            let effective_dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir.as_path()
+            };
+            for f in series_files(effective_dir, pattern) {
+                if !before.contains_key(&f) {
                     let _ = fs::remove_file(f);
                 }
             }
@@ -298,20 +344,24 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
         }
         (Output::File(out), Ok(())) => {
             let temp = temp_out.expect("temp path for file output");
+            if progress.is_cancelled() {
+                let _ = fs::remove_file(&temp);
+                return Err(Cancelled.into());
+            }
             let size = fs::metadata(&temp).map(|m| m.len()).unwrap_or(0);
             if size == 0 {
                 let _ = fs::remove_file(&temp);
                 bail!("FFmpeg finished but produced an empty file");
             }
-            if out.exists() {
-                fs::remove_file(out).with_context(|| {
+            if let Err(e) = fs::rename(&temp, out) {
+                let _ = fs::remove_file(&temp);
+                return Err(e).with_context(|| {
                     format!(
-                        "Could not replace {} (is it open in another program?)",
+                        "Could not save {} (is it open in another program?)",
                         out.display()
                     )
-                })?;
+                });
             }
-            fs::rename(&temp, out).with_context(|| format!("Could not save {}", out.display()))?;
             let name = out
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -328,15 +378,42 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
             ))
         }
         (Output::Series { dir, pattern }, Ok(())) => {
-            let made = series_files(dir, pattern)
-                .into_iter()
-                .filter(|f| !before.contains(f))
+            let effective_dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir.as_path()
+            };
+            if progress.is_cancelled() {
+                for f in series_files(effective_dir, pattern) {
+                    if !before.contains_key(&f) {
+                        let _ = fs::remove_file(f);
+                    }
+                }
+                return Err(Cancelled.into());
+            }
+            let current = series_files(effective_dir, pattern);
+            let mut made = current
+                .iter()
+                .filter(|f| match before.get(*f) {
+                    None => true,
+                    Some(prev_mtime) => {
+                        let cur_mtime = fs::metadata(f).ok().and_then(|m| m.modified().ok());
+                        cur_mtime != *prev_mtime || cur_mtime.is_none()
+                    }
+                })
                 .count();
+            if made == 0 && !before.is_empty() {
+                made = current.len();
+            }
             if made == 0 {
                 bail!("FFmpeg finished but no images were written");
             }
             let what = if made == 1 { "image" } else { "images" };
-            Ok(format!("{} {made} {what} → {}", job.verb, dir.display()))
+            Ok(format!(
+                "{} {made} {what} → {}",
+                job.verb,
+                effective_dir.display()
+            ))
         }
     }
 }

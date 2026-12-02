@@ -372,14 +372,18 @@ fn run_capture_in(
     });
     let mut stderr = child.stderr.take().context("No FFmpeg output")?;
     let errors = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr.read_to_string(&mut s);
-        s
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
     });
 
     let started = Instant::now();
     let mut speed = String::new();
-    span.progress.set(span.from, span.stage);
+    if span.duration > 0.0 {
+        span.progress.set(span.from, span.stage);
+    } else {
+        span.progress.set_stage(span.stage);
+    }
     loop {
         if span.progress.is_cancelled() {
             let _ = child.kill();
@@ -390,21 +394,27 @@ fn run_capture_in(
             Ok(line) => {
                 if let Some(s) = line.strip_prefix("speed=") {
                     speed = s.trim().to_string();
-                } else if let Some(t) = out_time(&line)
-                    && span.duration > 0.0
-                {
-                    let f = (t / span.duration).clamp(0.0, 1.0);
-                    let mut stage = span.stage.to_string();
-                    if !speed.is_empty() && speed != "N/A" {
-                        stage.push_str(&format!(" · {speed}"));
+                } else if let Some(t) = out_time(&line) {
+                    if span.duration > 0.0 {
+                        let f = (t / span.duration).clamp(0.0, 1.0);
+                        let mut stage = span.stage.to_string();
+                        if !speed.is_empty() && speed != "N/A" {
+                            stage.push_str(&format!(" · {speed}"));
+                        }
+                        let elapsed = started.elapsed().as_secs_f64();
+                        if f > 0.02 && elapsed > 1.0 {
+                            let left = elapsed / f - elapsed;
+                            stage.push_str(&format!(" · about {} left", format_eta(left)));
+                        }
+                        span.progress
+                            .set(span.from + (span.to - span.from) * f as f32, stage);
+                    } else {
+                        let mut stage = format!("{} · {}", span.stage, format_eta(t));
+                        if !speed.is_empty() && speed != "N/A" {
+                            stage.push_str(&format!(" · {speed}"));
+                        }
+                        span.progress.set_stage(stage);
                     }
-                    let elapsed = started.elapsed().as_secs_f64();
-                    if f > 0.02 && elapsed > 1.0 {
-                        let left = elapsed / f - elapsed;
-                        stage.push_str(&format!(" · about {} left", format_eta(left)));
-                    }
-                    span.progress
-                        .set(span.from + (span.to - span.from) * f as f32, stage);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -413,10 +423,15 @@ fn run_capture_in(
     }
     let status = child.wait().context("FFmpeg stopped unexpectedly")?;
     let errors = errors.join().unwrap_or_default();
+    span.progress.check()?;
     if !status.success() {
         bail!("{}", explain(&errors, status.code()));
     }
-    span.progress.set(span.to, span.stage);
+    if span.duration > 0.0 {
+        span.progress.set(span.to, span.stage);
+    } else {
+        span.progress.set_stage(span.stage);
+    }
     Ok(errors)
 }
 
@@ -448,7 +463,7 @@ pub fn grab_frame(path: &Path, secs: f64, width: u32) -> Result<Vec<u8>> {
         ])
         .arg("-i")
         .arg(path)
-        .args(["-frames:v", "1", "-an", "-sn", "-vf"])
+        .args(["-map", "0:V:0", "-frames:v", "1", "-an", "-sn", "-vf"])
         .arg(format!("scale={width}:-2:flags=bilinear"))
         .args(["-f", "image2pipe", "-c:v", "png", "-"])
         .stdout(Stdio::piped())
@@ -513,7 +528,7 @@ pub fn spawn_preview(
         .args(["-ss", &format!("{:.3}", from.max(0.0))])
         .arg("-i")
         .arg(path)
-        .args(["-map", "0:v:0", "-an", "-sn", "-vf"])
+        .args(["-map", "0:V:0", "-an", "-sn", "-vf"])
         .arg(format!("fps={fps:.3},scale={w}:{h}:flags=bilinear"))
         .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
         .stdout(Stdio::piped())

@@ -55,17 +55,24 @@ pub fn copies_video(info: &MediaInfo, opts: &Options) -> Option<bool> {
 }
 
 pub fn build(info: &MediaInfo, out: &Path, opts: &Options, caps: &Caps) -> Result<Job> {
+    if !info.has_video() && (!info.has_audio() || opts.audio == AudioMode::Remove) {
+        bail!("There is no video or audio left to save.");
+    }
     let c = opts.container;
     let mut a = input(&info.path);
     let mut encoder_name = None;
     let mut all_copied = true;
 
     if let Some(v) = &info.video {
-        a.pair("-map", "0:v:0");
+        a.pair("-map", "0:V:0");
         if copies_video(info, opts) == Some(true) {
             a.pair("-c:v", "copy");
             encoder_name = Some(v.codec.clone());
         } else {
+            let (w, h) = v.display_size();
+            if w % 2 != 0 || h % 2 != 0 {
+                a.pair("-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2");
+            }
             let codec = opts
                 .video
                 .filter(|vc| c.video_choices().contains(vc))
@@ -155,16 +162,20 @@ pub fn build_gif(info: &MediaInfo, out: &Path, o: &GifOptions, caps: &Caps) -> R
     let Some(v) = &info.video else {
         bail!("This file has no video.");
     };
-    if info.duration > 0.0 && o.start >= info.duration {
+    let start = o.start.max(0.0);
+    if o.length < 0.0 {
+        bail!("Length cannot be negative.");
+    }
+    if info.duration > 0.0 && start >= info.duration {
         bail!("The start time is past the end of the video.");
     }
     let mut length = if o.length > 0.0 {
         o.length
     } else {
-        (info.duration - o.start).max(0.0)
+        (info.duration - start).max(0.0)
     };
     if info.duration > 0.0 {
-        length = length.min(info.duration - o.start);
+        length = length.min(info.duration - start);
     }
     let (w, _) = v.display_size();
     let width = if o.width == 0 {
@@ -175,8 +186,8 @@ pub fn build_gif(info: &MediaInfo, out: &Path, o: &GifOptions, caps: &Caps) -> R
     let base = format!("fps={},scale={width}:-2:flags=lanczos", o.fps.clamp(1, 50));
 
     let mut a = Args::new();
-    if o.start > 0.0 {
-        a.pair("-ss", format!("{:.3}", o.start));
+    if start > 0.0 {
+        a.pair("-ss", format!("{start:.3}"));
     }
     if length > 0.0 {
         a.pair("-t", format!("{length:.3}"));
@@ -188,7 +199,7 @@ pub fn build_gif(info: &MediaInfo, out: &Path, o: &GifOptions, caps: &Caps) -> R
             a.pair(
                 "-filter_complex",
                 format!(
-                    "[0:v:0]{base},split[a][b];[a]palettegen=max_colors={}:stats_mode=diff[p];\
+                    "[0:V:0]{base},split[a][b];[a]palettegen=max_colors={}:stats_mode=diff[p];\
                      [b][p]paletteuse=dither={dither}:diff_mode=rectangle",
                     o.colors.clamp(2, 256)
                 ),
@@ -201,7 +212,7 @@ pub fn build_gif(info: &MediaInfo, out: &Path, o: &GifOptions, caps: &Caps) -> R
             } else {
                 "libwebp"
             };
-            a.pair("-map", "0:v:0").pair("-vf", base);
+            a.pair("-map", "0:V:0").pair("-vf", base);
             a.pair("-c:v", enc)
                 .pair("-lossless", "0")
                 .pair("-q:v", o.quality.min(100).to_string())
