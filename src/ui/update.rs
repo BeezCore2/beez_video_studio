@@ -13,7 +13,7 @@ enum State {
     /// `manual` = the user pressed "Check for updates" (so report "up to date" and errors).
     Checking {
         manual: bool,
-        gen: u64,
+        seq: u64,
         rx: mpsc::Receiver<Result<Option<Available>>>,
     },
     Available(Available),
@@ -52,14 +52,14 @@ impl UpdateUi {
 
     fn check(&mut self, ctx: &egui::Context, manual: bool) {
         self.check_gen = self.check_gen.wrapping_add(1);
-        let gen = self.check_gen;
+        let seq = self.check_gen;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(updater::check());
             ctx.request_repaint();
         });
-        self.state = State::Checking { manual, gen, rx };
+        self.state = State::Checking { manual, seq, rx };
     }
 
     fn install(&mut self, ctx: &egui::Context, avail: Available) {
@@ -78,8 +78,8 @@ impl UpdateUi {
 
     pub fn poll(&mut self) {
         let next = match &self.state {
-            State::Checking { manual, gen, rx } => {
-                if *gen != self.check_gen {
+            State::Checking { manual, seq, rx } => {
+                if *seq != self.check_gen {
                     return;
                 }
                 match rx.try_recv() {

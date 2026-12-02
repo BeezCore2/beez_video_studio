@@ -341,12 +341,21 @@ impl VideoCodec {
                 a.pair("-quality", quality);
                 match rate {
                     Rate::Quality(crf) => {
-                        let qp = q(crf);
-                        a.pair("-rc", "cqp")
-                            .pair("-qp_i", qp.to_string())
-                            .pair("-qp_p", (qp + 2).to_string());
-                        if self == VideoCodec::H264 {
-                            a.pair("-qp_b", (qp + 4).to_string());
+                        if self == VideoCodec::Av1 {
+                            // av1_amf Q-index uses 1..=255 instead of 0..=63.
+                            let qp_i = (q(crf) as u16 * 4).clamp(1, 255);
+                            let qp_p = (qp_i + 8).min(255);
+                            a.pair("-rc", "cqp")
+                                .pair("-qp_i", qp_i.to_string())
+                                .pair("-qp_p", qp_p.to_string());
+                        } else {
+                            let qp = q(crf);
+                            a.pair("-rc", "cqp")
+                                .pair("-qp_i", qp.to_string())
+                                .pair("-qp_p", (qp + 2).min(51).to_string());
+                            if self == VideoCodec::H264 {
+                                a.pair("-qp_b", (qp + 4).min(51).to_string());
+                            }
                         }
                     }
                     Rate::Bitrate(bps) => {
@@ -394,7 +403,12 @@ impl VideoCodec {
     /// The working directory two-pass encodes must run in (x265 only).
     pub fn pass_dir(self, log: &str) -> Option<std::path::PathBuf> {
         (self == VideoCodec::H265)
-            .then(|| std::path::Path::new(log).parent().map(|p| p.to_path_buf()))
+            .then(|| {
+                std::path::Path::new(log)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_path_buf())
+            })
             .flatten()
     }
 
@@ -604,11 +618,11 @@ impl Container {
         let text = |c: &str| matches!(c, "subrip" | "ass" | "ssa" | "mov_text" | "webvtt" | "text");
         match self {
             Container::Mkv => {
-                a.pair("-map", "0:s?");
-                if subtitle_codecs.iter().any(|c| c == "mov_text") {
-                    a.pair("-c:s", "srt");
-                } else {
-                    a.pair("-c:s", "copy");
+                a.pair("-map", "0:s?").pair("-c:s", "copy");
+                for (i, codec) in subtitle_codecs.iter().enumerate() {
+                    if codec == "mov_text" {
+                        a.pair(format!("-c:s:{i}"), "srt");
+                    }
                 }
             }
             Container::Mp4 | Container::Mov if subtitle_codecs.iter().all(|c| text(c)) => {
@@ -725,6 +739,11 @@ mod tests {
         assert!(amd.has_pair("-c:v", "h264_amf"));
         assert!(amd.has_pair("-b:v", "2000k"));
         assert!(amd.has_pair("-maxrate", "3000k"));
+
+        let av1_amd =
+            VideoCodec::Av1.args(Backend::Amd, Rate::Quality(26), Speed::Balanced, false);
+        assert!(av1_amd.has_pair("-c:v", "av1_amf"));
+        assert!(av1_amd.has_pair("-qp_i", "152") && av1_amd.has_pair("-qp_p", "160"));
     }
 
     #[test]
@@ -758,6 +777,7 @@ mod tests {
         let s = a.strings();
         assert_eq!(s.iter().filter(|x| *x == "-x265-params").count(), 1);
         assert!(a.has_pair("-x265-params", "log-level=error:pass=1:stats=log.log"));
+        assert_eq!(VideoCodec::H265.pass_dir("log"), None);
         let b = VideoCodec::H264.pass_args(2, "p");
         assert!(b.has_pair("-pass", "2") && b.has_pair("-passlogfile", "p"));
     }
@@ -779,11 +799,9 @@ mod tests {
         assert!(Container::Mkv.mux_args(None).0.is_empty());
 
         let subs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(
-            Container::Mkv
-                .subtitle_args(&subs(&["mov_text"]))
-                .has_pair("-c:s", "srt")
-        );
+        let mkv_subs = Container::Mkv.subtitle_args(&subs(&["mov_text", "hdmv_pgs_subtitle"]));
+        assert!(mkv_subs.has_pair("-c:s", "copy") && mkv_subs.has_pair("-c:s:0", "srt"));
+        assert!(!mkv_subs.has("-c:s:1"));
         assert!(
             Container::Mp4
                 .subtitle_args(&subs(&["subrip"]))

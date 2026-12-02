@@ -60,8 +60,8 @@ pub fn check() -> Result<Option<Available>> {
     let newer = u
         .get_newer_releases()
         .context("Could not reach GitHub to check for updates")?;
-    let mut best = None;
-    for r in newer {
+    let mut best: Option<self_update::update::Release> = None;
+    for r in newer.into_vec() {
         let ver = r.version().trim_start_matches('v');
         if !allow_pre && ver.contains('-') {
             continue;
@@ -71,7 +71,9 @@ pub fn check() -> Result<Option<Available>> {
         }
         let replace = match &best {
             None => true,
-            Some(prev) => bump_is_greater(prev.version().trim_start_matches('v'), ver).unwrap_or(false),
+            Some(prev) => {
+                bump_is_greater(prev.version().trim_start_matches('v'), ver).unwrap_or(false)
+            }
         };
         if replace {
             best = Some(r);
@@ -99,7 +101,7 @@ pub fn install(target_tag: &str) -> Result<String> {
         .bin_name(BIN_NAME)
         .current_version(CURRENT_VERSION)
         .update_strategy(UpdateStrategy::Latest)
-        .target_version_tag(target_tag)
+        .release_tag(target_tag)
         .timeout(Duration::from_secs(120))
         .show_download_progress(false)
         .show_output(false)
@@ -108,7 +110,7 @@ pub fn install(target_tag: &str) -> Result<String> {
         .context("Could not set up the updater")?
         .update()
         .context("The update could not be installed")?;
-    if !status.updated() {
+    if !status.is_updated() {
         bail!("No newer release was available to install.");
     }
     Ok(status.version().trim_start_matches('v').to_string())

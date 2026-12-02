@@ -34,9 +34,15 @@ impl VideoStream {
         }
     }
 
-    /// Whether the pixels are 10/12-bit (HDR or pro footage).
+    /// Whether the pixels are 10/12/16-bit (HDR or pro footage).
     pub fn high_bit_depth(&self) -> bool {
-        self.pix_fmt.contains("10") || self.pix_fmt.contains("12")
+        let f = self.pix_fmt.as_str();
+        [
+            "p10", "p12", "p14", "p16", "010", "012", "016", "gray10", "gray12", "gray16",
+            "rgb48", "rgba64",
+        ]
+        .iter()
+        .any(|tok| f.contains(tok))
     }
 }
 
@@ -177,6 +183,7 @@ struct Stream {
     pix_fmt: String,
     avg_frame_rate: String,
     r_frame_rate: String,
+    duration: Option<String>,
     bit_rate: Option<String>,
     nb_frames: Option<String>,
     channels: u32,
@@ -202,34 +209,63 @@ fn num<T: std::str::FromStr>(s: &Option<String>) -> Option<T> {
     s.as_deref().and_then(|v| v.trim().parse().ok())
 }
 
+fn pos_f64(s: &Option<String>) -> Option<f64> {
+    num::<f64>(s).filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn tag_duration(tags: &BTreeMap<String, String>) -> Option<f64> {
+    tags.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("duration"))
+        .and_then(|(_, v)| parse_time(v))
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
 /// "30000/1001" → 29.97.
 fn rate(s: &str) -> f64 {
-    match s.split_once('/') {
+    let f = match s.split_once('/') {
         Some((n, d)) => {
             let (n, d): (f64, f64) = (n.parse().unwrap_or(0.0), d.parse().unwrap_or(0.0));
             if d > 0.0 { n / d } else { 0.0 }
         }
         None => s.parse().unwrap_or(0.0),
-    }
+    };
+    if f.is_finite() && f > 0.0 { f } else { 0.0 }
 }
 
 fn rotation(s: &Stream) -> i32 {
     let from_side = s
         .side_data_list
         .iter()
-        .find_map(|d| d.get("rotation").and_then(|r| r.as_f64()));
-    let from_tag = s.tags.get("rotate").and_then(|r| r.parse::<f64>().ok());
-    let deg = from_side.or(from_tag).unwrap_or(0.0).round() as i32;
-    deg.rem_euclid(360) / 90 * 90
+        .find_map(|d| d.get("rotation").and_then(|r| r.as_f64()))
+        .filter(|d| d.is_finite());
+    // Legacy `rotate` tag is clockwise while Display Matrix `rotation` is counter-clockwise.
+    let from_tag = s
+        .tags
+        .get("rotate")
+        .and_then(|r| r.parse::<f64>().ok())
+        .filter(|d| d.is_finite())
+        .map(|d| -d);
+    let deg = from_side.or(from_tag).unwrap_or(0.0);
+    ((deg / 90.0).round() as i32 * 90).rem_euclid(360)
 }
 
 /// Build [`MediaInfo`] from ffprobe's JSON output.
 pub fn parse(json: &str, path: &Path, file_size: u64) -> Result<MediaInfo> {
     let p: Probe = serde_json::from_str(json).context("Could not read the media details")?;
+    let duration = pos_f64(&p.format.duration)
+        .or_else(|| p.streams.iter().filter_map(|s| pos_f64(&s.duration)).reduce(f64::max))
+        .or_else(|| {
+            p.streams
+                .iter()
+                .filter_map(|s| tag_duration(&s.tags))
+                .chain(tag_duration(&p.format.tags))
+                .reduce(f64::max)
+        })
+        .unwrap_or(0.0);
     let mut info = MediaInfo {
         path: path.to_path_buf(),
         size: num(&p.format.size).unwrap_or(file_size),
-        duration: num(&p.format.duration).unwrap_or(0.0),
+        duration,
         bit_rate: num(&p.format.bit_rate),
         format: p.format.format_name.clone(),
         format_long: p.format.format_long_name.clone(),
@@ -378,8 +414,34 @@ mod tests {
     fn rates() {
         assert_eq!(rate("25/1"), 25.0);
         assert_eq!(rate("0/0"), 0.0);
+        assert_eq!(rate("NaN"), 0.0);
+        assert_eq!(rate("-25/1"), 0.0);
         assert_eq!(fmt_fps(25.0), "25");
         assert_eq!(fmt_bitrate(2_500_000), "2.5 Mbps");
         assert_eq!(fmt_bitrate(128_000), "128 kbps");
+    }
+
+    #[test]
+    fn duration_fallbacks_rotation_and_bit_depth() {
+        let json = r#"{"streams":[
+            {"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+             "pix_fmt":"yuv410p","duration":"42.5","tags":{"rotate":"90"}}
+          ],"format":{"format_name":"matroska,webm","duration":"NaN"}}"#;
+        let i = parse(json, Path::new("a.mkv"), 100).unwrap();
+        assert!((i.duration - 42.5).abs() < 1e-6);
+        let v = i.video.as_ref().unwrap();
+        assert_eq!(v.rotation, 270);
+        assert!(!v.high_bit_depth());
+
+        let matroska = r#"{"streams":[
+            {"codec_type":"video","codec_name":"vp9","width":1280,"height":720,
+             "pix_fmt":"yuv420p16le","side_data_list":[{"rotation":-89.4}],
+             "tags":{"DURATION":"00:01:15.500000000"}}
+          ],"format":{"format_name":"matroska,webm"}}"#;
+        let i2 = parse(matroska, Path::new("b.webm"), 100).unwrap();
+        assert!((i2.duration - 75.5).abs() < 1e-6);
+        let v2 = i2.video.as_ref().unwrap();
+        assert_eq!(v2.rotation, 90);
+        assert!(v2.high_bit_depth());
     }
 }

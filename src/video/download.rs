@@ -53,6 +53,7 @@ pub fn install(progress: &Progress) -> Result<String> {
 
     let mut last_error = None;
     for url in sources() {
+        progress.check()?;
         match download(url, &zip_path, progress) {
             Ok(()) => {
                 last_error = None;
@@ -60,8 +61,8 @@ pub fn install(progress: &Progress) -> Result<String> {
             }
             Err(e) => {
                 let _ = fs::remove_file(&zip_path);
-                if super::progress::is_cancelled(&e) {
-                    return Err(e);
+                if progress.is_cancelled() || super::progress::is_cancelled(&e) {
+                    return Err(super::progress::Cancelled.into());
                 }
                 last_error = Some(e);
             }
@@ -71,6 +72,7 @@ pub fn install(progress: &Progress) -> Result<String> {
         return Err(e.context("FFmpeg could not be downloaded. Check your internet connection."));
     }
 
+    progress.check()?;
     progress.set(0.92, "Unpacking");
     let result = extract(&zip_path, &dir);
     let _ = fs::remove_file(&zip_path);
@@ -87,9 +89,12 @@ pub fn install(progress: &Progress) -> Result<String> {
 
 fn download(url: &str, dest: &Path, progress: &Progress) -> Result<()> {
     let host = url.split('/').nth(2).unwrap_or(url);
-    progress.set(0.0, format!("Connecting to {host}"));
+    progress.set_stage(format!("Connecting to {host}"));
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_send_request(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
         .user_agent("BeezVideoStudio")
         .build()
         .into();
@@ -130,7 +135,7 @@ fn download(url: &str, dest: &Path, progress: &Progress) -> Result<()> {
                         human_size(t)
                     ),
                 ),
-                _ => progress.set(0.0, format!("Downloading FFmpeg · {}", human_size(done))),
+                _ => progress.set_stage(format!("Downloading FFmpeg · {}", human_size(done))),
             }
         }
     }
@@ -153,36 +158,56 @@ fn extract(zip_path: &Path, dir: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(file).context("The download is not a valid zip file")?;
     let wanted = ["ffmpeg.exe", "ffprobe.exe"];
     let mut found = Vec::new();
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(name) = entry.enclosed_name() else {
-            continue;
-        };
-        let Some(file_name) = name.file_name().map(|f| f.to_string_lossy().to_lowercase()) else {
-            continue;
-        };
-        let in_bin = name
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|p| p.eq_ignore_ascii_case("bin"));
-        if !in_bin || !wanted.contains(&file_name.as_str()) || found.contains(&file_name) {
-            continue;
-        }
-        let target = dir.join(&file_name);
-        let temp: PathBuf = dir.join(format!("{file_name}.part"));
-        {
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let stage_res: Result<()> = (|| {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            if !entry.is_file() {
+                continue;
+            }
+            let Some(name) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(file_name) = name.file_name().map(|f| f.to_string_lossy().to_lowercase())
+            else {
+                continue;
+            };
+            let in_bin = name
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|p| p.eq_ignore_ascii_case("bin"));
+            if !in_bin || !wanted.contains(&file_name.as_str()) || found.contains(&file_name) {
+                continue;
+            }
+            let target = dir.join(&file_name);
+            let temp: PathBuf = dir.join(format!("{file_name}.part"));
+            staged.push((temp.clone(), target));
             let mut out = File::create(&temp)
                 .with_context(|| format!("Could not write {}", temp.display()))?;
-            io::copy(&mut entry, &mut out).context("Could not unpack FFmpeg")?;
+            let n = io::copy(&mut entry, &mut out).context("Could not unpack FFmpeg")?;
+            if n == 0 {
+                bail!("{} in the download is empty", file_name);
+            }
+            found.push(file_name);
         }
-        // Replacing fails if an old copy is running; the old one then stays in use.
-        let _ = fs::remove_file(&target);
-        fs::rename(&temp, &target)
-            .with_context(|| format!("Could not write {}", target.display()))?;
-        found.push(file_name);
+        if found.len() < wanted.len() {
+            bail!("The download did not contain ffmpeg.exe and ffprobe.exe");
+        }
+        Ok(())
+    })();
+    if let Err(e) = stage_res {
+        for (temp, _) in &staged {
+            let _ = fs::remove_file(temp);
+        }
+        return Err(e);
     }
-    if found.len() < wanted.len() {
-        bail!("The download did not contain ffmpeg.exe and ffprobe.exe");
+    for (idx, (temp, target)) in staged.iter().enumerate() {
+        if let Err(e) = fs::rename(temp, target) {
+            for (rem, _) in &staged[idx..] {
+                let _ = fs::remove_file(rem);
+            }
+            return Err(e).with_context(|| format!("Could not write {}", target.display()));
+        }
     }
     Ok(())
 }

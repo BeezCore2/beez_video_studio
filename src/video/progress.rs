@@ -22,13 +22,21 @@ impl std::error::Error for Cancelled {}
 
 const UNKNOWN: u32 = u32::MAX;
 
-#[derive(Default)]
 struct Inner {
-    /// Fraction done × 10 000, or `UNKNOWN` (initialised lazily, see `fraction`).
+    /// Fraction done × 10 000, or `UNKNOWN`.
     done: AtomicU32,
-    known: AtomicBool,
     cancel: AtomicBool,
     stage: Mutex<String>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            done: AtomicU32::new(UNKNOWN),
+            cancel: AtomicBool::new(false),
+            stage: Mutex::new(String::new()),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -41,16 +49,23 @@ impl Progress {
             (fraction.clamp(0.0, 1.0) * 10_000.0) as u32,
             Ordering::Relaxed,
         );
-        self.0.known.store(true, Ordering::Relaxed);
         if let Ok(mut s) = self.0.stage.lock() {
             *s = stage.into();
         }
     }
 
-    /// Fraction done, or `None` before the first report.
+    /// Report the current stage with an indeterminate (unknown) progress fraction.
+    pub fn set_stage(&self, stage: impl Into<String>) {
+        self.0.done.store(UNKNOWN, Ordering::Relaxed);
+        if let Ok(mut s) = self.0.stage.lock() {
+            *s = stage.into();
+        }
+    }
+
+    /// Fraction done, or `None` before the first report or while indeterminate.
     pub fn fraction(&self) -> Option<f32> {
         let v = self.0.done.load(Ordering::Relaxed);
-        (self.0.known.load(Ordering::Relaxed) && v != UNKNOWN).then(|| v as f32 / 10_000.0)
+        (v != UNKNOWN).then(|| v as f32 / 10_000.0)
     }
 
     pub fn stage(&self) -> String {
@@ -88,9 +103,21 @@ mod tests {
     fn progress_and_cancel() {
         let p = Progress::default();
         assert_eq!(p.fraction(), None);
+        p.set_stage("Connecting");
+        assert_eq!(p.fraction(), None);
+        assert_eq!(p.stage(), "Connecting");
+        p.set_stage("Connecting");
+        assert_eq!(p.fraction(), None);
+        assert_eq!(p.stage(), "Connecting");
         p.set(0.3, "Working");
         assert!((p.fraction().unwrap() - 0.3).abs() < 1e-3);
         assert_eq!(p.stage(), "Working");
+        p.set_stage("Unknown length");
+        assert_eq!(p.fraction(), None);
+        assert_eq!(p.stage(), "Unknown length");
+        p.set_stage("Indeterminate");
+        assert_eq!(p.fraction(), None);
+        assert_eq!(p.stage(), "Indeterminate");
         assert!(p.check().is_ok());
         p.clone().cancel();
         let err: anyhow::Error =
