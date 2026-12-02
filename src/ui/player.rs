@@ -26,6 +26,7 @@ pub struct Player {
     running: Option<Running>,
     /// The frame on screen while playing (kept after stopping until the next seek).
     pub texture: Option<TextureHandle>,
+    texture_path: Option<PathBuf>,
     /// Time of the frame on screen.
     pub time: f64,
 }
@@ -41,6 +42,12 @@ impl Player {
         self.running.as_ref().is_some_and(|r| r.path == path)
     }
 
+    pub fn texture_for(&self, path: &Path) -> Option<&TextureHandle> {
+        self.texture
+            .as_ref()
+            .filter(|_| self.texture_path.as_deref() == Some(path))
+    }
+
     pub fn playing(&self) -> bool {
         self.running.is_some()
     }
@@ -48,6 +55,9 @@ impl Player {
     /// Start playing `info` from `from` seconds.
     pub fn play(&mut self, info: &MediaInfo, from: f64) {
         self.stop();
+        if self.texture_path.as_deref() != Some(info.path.as_path()) {
+            self.clear();
+        }
         let Some(v) = &info.video else { return };
         let (dw, dh) = v.display_size();
         if dw == 0 || dh == 0 {
@@ -99,6 +109,7 @@ impl Player {
     /// Forget the last frame (after a seek, so the viewer shows the new position).
     pub fn clear(&mut self) {
         self.texture = None;
+        self.texture_path = None;
     }
 
     /// Show the newest decoded frame. Returns `Some(time)` while playing, `None` when
@@ -119,6 +130,7 @@ impl Player {
         }
         if let Some((t, img)) = latest {
             self.time = t;
+            self.texture_path = Some(r.path.clone());
             match &mut self.texture {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => {

@@ -52,6 +52,10 @@ impl TransformState {
             flip_h: self.o.flip_h,
             flip_v: self.o.flip_v,
             crop: self.o.crop,
+            pad: match self.o.resize {
+                Resize::Pad(w, h) => Some((w, h)),
+                _ => None,
+            },
         }
     }
 
@@ -163,6 +167,12 @@ impl TransformState {
                 });
             });
         }
+        self.o.resize = match self.kind {
+            ResizeKind::Keep => Resize::Keep,
+            ResizeKind::Short(h) => Resize::Short(h),
+            ResizeKind::Fit => Resize::Fit(self.box_w.max(2), self.box_h.max(2)),
+            ResizeKind::Pad => Resize::Pad(self.box_w.max(2), self.box_h.max(2)),
+        };
         let o = &mut self.o;
         field(ui, "Frame rate", "", |ui| {
             combo(
@@ -180,29 +190,32 @@ impl TransformState {
             );
         });
 
-        let ext = same_ext_or(&info, "mp4");
+        let (filters, _) = transform_filters(sw, sh, o);
+        let ext = if o.rotation_only() {
+            stream_copy_ext(&info)
+        } else {
+            same_ext_or(&info, "mp4")
+        };
         let container = Container::from_ext(&ext).unwrap_or(Container::Mp4);
-        if o.rotation_only()
+        let lossless_rot = o.rotation_only()
             && matches!(container, Container::Mp4 | Container::Mov | Container::Mkv)
-        {
+            && container.accepts_video(&v.codec)
+            && info.audio.iter().all(|a| container.accepts_audio(&a.codec));
+        if lossless_rot {
             hint(
                 ui,
                 I_FLASH,
                 "Only rotating: saved instantly, without re-encoding.",
             );
         } else {
+            let codec = edit::reencode_codec(&info, container);
             field(ui, "Encoder", "", |ui| {
-                backend_combo(ui, "t_backend", &mut o.backend, VideoCodec::H264, cx.caps)
+                backend_combo(ui, "t_backend", &mut o.backend, codec, cx.caps)
             });
         }
 
         ui.add_space(8.0);
-        let nothing = o.rotate == 0
-            && !o.flip_h
-            && !o.flip_v
-            && o.crop.is_none()
-            && o.fps.is_none()
-            && (ow, oh) == (sw, sh);
+        let nothing = filters.is_empty() && !o.rotation_only();
         if action_button(ui, !nothing, &labeled(I_SAVE, "Save video…")) {
             let out = save_as(Some(&info.path), "edited", &ext)?;
             return job_task("Saving", edit::build_transform(&info, &out, o, cx.caps));

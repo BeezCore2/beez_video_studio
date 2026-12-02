@@ -34,10 +34,14 @@ fn time_edit(ui: &mut egui::Ui, salt: &str, value: f64, buf: &mut String) -> Opt
     let r = ui.add(
         egui::TextEdit::singleline(buf)
             .id(id)
-            .desired_width(96.0)
+            .desired_width(76.0)
             .font(egui::TextStyle::Monospace),
     );
     if r.lost_focus() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            *buf = fmt_time(value, true);
+            return None;
+        }
         let t = parse_time(buf);
         *buf = fmt_time(t.unwrap_or(value), true);
         return t;
@@ -107,7 +111,14 @@ impl Timeline {
         let p = Palette::current(ui);
         let dur = clip.duration().max(0.001);
         let Some(info) = clip.info().cloned() else {
-            ui.centered_and_justified(|ui| caption(ui, "Reading the clip…"));
+            ui.set_height(150.0);
+            ui.centered_and_justified(|ui| {
+                if let Some(err) = &clip.src.error {
+                    ui.add(egui::Label::new(RichText::new(err).color(p.error).size(13.0)).wrap());
+                } else {
+                    caption(ui, "Reading the clip…");
+                }
+            });
             return ev;
         };
 
@@ -131,7 +142,7 @@ impl Timeline {
             if command(ui, clip.has_range(), I_CLEAR, "Clear range") {
                 clip.clear_range();
             }
-            ui.add_space(12.0);
+            ui.add_space(6.0);
             ui.label(secondary(ui, "In"));
             if let Some(t) = time_edit(ui, "range_in", clip.range_in, &mut self.in_text) {
                 clip.set_in(t);
@@ -140,32 +151,42 @@ impl Timeline {
             if let Some(t) = time_edit(ui, "range_out", clip.range_out, &mut self.out_text) {
                 clip.set_out(t);
             }
-            ui.label(secondary(ui, "  Range"));
+            ui.label(secondary(ui, " Range"));
             ui.label(
                 RichText::new(fmt_time(clip.range_out - clip.range_in, true))
                     .monospace()
                     .strong(),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {}",
-                        fmt_time(clip.playhead, true),
-                        fmt_time(dur, true)
-                    ))
-                    .monospace()
-                    .color(p.text2),
-                );
-            });
+            if ui.available_width() >= 160.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}",
+                            fmt_time(clip.playhead, true),
+                            fmt_time(dur, true)
+                        ))
+                        .monospace()
+                        .color(p.text2),
+                    );
+                });
+            }
         });
         ui.add_space(4.0);
 
         let height = RULER + VIDEO + 4.0 + AUDIO;
         let (full, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-        let area = Rect::from_min_max(pos2(full.left() + GUTTER, full.top()), full.max);
+        let pad_x = 6.0;
+        let area = Rect::from_min_max(
+            pos2(full.left() + GUTTER + pad_x, full.top()),
+            pos2(
+                (full.right() - pad_x).max(full.left() + GUTTER + pad_x + 10.0),
+                full.bottom(),
+            ),
+        );
+        let hit_area = area.expand2(Vec2::new(pad_x, 0.0));
         let resp = ui.interact(
-            area,
+            hit_area,
             ui.scope_id().with("timeline"),
             Sense::click_and_drag(),
         );
@@ -187,7 +208,7 @@ impl Timeline {
         for (r, icon, name) in [(vtrack, I_VIDEO, "V1"), (atrack, I_AUDIO, "A1")] {
             let label = Rect::from_min_max(
                 pos2(full.left(), r.top()),
-                pos2(area.left() - 4.0, r.bottom()),
+                pos2(full.left() + GUTTER - 4.0, r.bottom()),
             );
             painter.rect_filled(label, 4.0, track_bg);
             painter.text(
@@ -236,8 +257,8 @@ impl Timeline {
         }
 
         // Video track: frames across the whole clip.
-        painter.rect_filled(vtrack, 3.0, Color32::from_gray(12));
         if info.has_video() {
+            painter.rect_filled(vtrack, 3.0, Color32::from_gray(12));
             let path = info.path.clone();
             let aspect = info.video.as_ref().map(|v| {
                 let (w, h) = v.display_size();
@@ -266,6 +287,7 @@ impl Timeline {
                 }
             }
         } else {
+            painter.rect_filled(vtrack, 3.0, p.well);
             painter.text(
                 vtrack.center(),
                 Align2::CENTER_CENTER,
@@ -277,13 +299,18 @@ impl Timeline {
 
         // Audio track: waveform.
         painter.rect_filled(atrack, 3.0, p.well);
+        let wave_tint = if p.dark {
+            Color32::from_rgb(0xB9, 0xAA, 0x92)
+        } else {
+            Color32::from_rgb(0x66, 0x5A, 0x4A)
+        };
         if info.has_audio() {
             if let Some(tex) = waves.get(ui.ctx(), &info.path) {
                 painter.image(
                     tex.id(),
                     atrack,
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
+                    wave_tint,
                 );
             } else {
                 painter.text(
@@ -369,11 +396,22 @@ impl Timeline {
 
         // Interaction: drag a range handle, otherwise scrub the playhead.
         if let Some(pos) = resp.interact_pointer_pos() {
-            if resp.drag_started() || resp.clicked() || self.drag.is_none() {
+            if self.drag.is_none() {
                 let on_tracks = pos.y >= tracks.top();
-                self.drag = Some(if on_tracks && (pos.x - xi).abs() <= 7.0 {
+                let di = (pos.x - xi).abs();
+                let do_ = (pos.x - xo).abs();
+                self.drag = Some(if on_tracks && di <= 9.0 && do_ <= 9.0 {
+                    if do_ < di
+                        || ((di - do_).abs() < 0.5
+                            && (pos.x >= (xi + xo) * 0.5 || xi <= area.left() + 1.0))
+                    {
+                        Drag::Out
+                    } else {
+                        Drag::In
+                    }
+                } else if on_tracks && di <= 9.0 {
                     Drag::In
-                } else if on_tracks && (pos.x - xo).abs() <= 7.0 {
+                } else if on_tracks && do_ <= 9.0 {
                     Drag::Out
                 } else {
                     Drag::Playhead
@@ -394,7 +432,7 @@ impl Timeline {
         }
         if let Some(h) = resp.hover_pos()
             && h.y >= tracks.top()
-            && ((h.x - xi).abs() <= 7.0 || (h.x - xo).abs() <= 7.0)
+            && ((h.x - xi).abs() <= 9.0 || (h.x - xo).abs() <= 9.0)
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }

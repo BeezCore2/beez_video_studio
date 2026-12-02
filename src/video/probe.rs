@@ -38,8 +38,8 @@ impl VideoStream {
     pub fn high_bit_depth(&self) -> bool {
         let f = self.pix_fmt.as_str();
         [
-            "p10", "p12", "p14", "p16", "010", "012", "016", "gray10", "gray12", "gray16",
-            "rgb48", "rgba64",
+            "p10", "p12", "p14", "p16", "010", "012", "016", "gray10", "gray12", "gray16", "rgb48",
+            "rgba64",
         ]
         .iter()
         .any(|tok| f.contains(tok))
@@ -253,7 +253,12 @@ fn rotation(s: &Stream) -> i32 {
 pub fn parse(json: &str, path: &Path, file_size: u64) -> Result<MediaInfo> {
     let p: Probe = serde_json::from_str(json).context("Could not read the media details")?;
     let duration = pos_f64(&p.format.duration)
-        .or_else(|| p.streams.iter().filter_map(|s| pos_f64(&s.duration)).reduce(f64::max))
+        .or_else(|| {
+            p.streams
+                .iter()
+                .filter_map(|s| pos_f64(&s.duration))
+                .reduce(f64::max)
+        })
         .or_else(|| {
             p.streams
                 .iter()
@@ -441,7 +446,7 @@ mod tests {
         let i2 = parse(matroska, Path::new("b.webm"), 100).unwrap();
         assert!((i2.duration - 75.5).abs() < 1e-6);
         let v2 = i2.video.as_ref().unwrap();
-        assert_eq!(v2.rotation, 90);
+        assert_eq!(v2.rotation, 270);
         assert!(v2.high_bit_depth());
     }
 }

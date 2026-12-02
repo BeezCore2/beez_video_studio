@@ -740,8 +740,7 @@ mod tests {
         assert!(amd.has_pair("-b:v", "2000k"));
         assert!(amd.has_pair("-maxrate", "3000k"));
 
-        let av1_amd =
-            VideoCodec::Av1.args(Backend::Amd, Rate::Quality(26), Speed::Balanced, false);
+        let av1_amd = VideoCodec::Av1.args(Backend::Amd, Rate::Quality(26), Speed::Balanced, false);
         assert!(av1_amd.has_pair("-c:v", "av1_amf"));
         assert!(av1_amd.has_pair("-qp_i", "152") && av1_amd.has_pair("-qp_p", "160"));
     }

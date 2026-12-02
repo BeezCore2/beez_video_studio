@@ -42,7 +42,7 @@ type Key = (PathBuf, u64, u32);
 enum Slot {
     Loading,
     Failed,
-    Ready(TextureHandle),
+    Ready { tex: TextureHandle, last_used: u64 },
 }
 
 enum Decoded {
@@ -67,6 +67,7 @@ pub struct Frames {
     tx: Sender<Done>,
     rx: Receiver<Done>,
     started: bool,
+    tick: u64,
 }
 
 impl Default for Frames {
@@ -81,6 +82,7 @@ impl Default for Frames {
             tx,
             rx,
             started: false,
+            tick: 0,
         }
     }
 }
@@ -88,6 +90,16 @@ impl Default for Frames {
 /// How many queued requests are kept; older ones are dropped (and re-requested if still
 /// on screen).
 const MAX_PENDING: usize = 12;
+const MAX_LARGE_TEXTURES: usize = 24;
+const MAX_SMALL_TEXTURES: usize = 120;
+
+fn quantize_ms(secs: f64, width: u32) -> u64 {
+    if width >= 640 {
+        (secs.max(0.0) * 1000.0).round() as u64
+    } else {
+        ((secs.max(0.0) * 10.0).round() as u64) * 100
+    }
+}
 
 impl Frames {
     fn start(&mut self, ctx: &egui::Context) {
@@ -137,14 +149,62 @@ impl Frames {
         }
     }
 
+    fn evict_lru(&mut self, large: bool, limit: usize) {
+        let mut entries: Vec<(Key, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(k, s)| match s {
+                Slot::Ready { last_used, .. } if (k.2 >= 640) == large => {
+                    Some((k.clone(), *last_used))
+                }
+                _ => None,
+            })
+            .collect();
+        if entries.len() <= limit {
+            return;
+        }
+        entries.sort_by_key(|(_, used)| *used);
+        for (k, _) in entries
+            .into_iter()
+            .take(self.slots.len())
+            .collect::<Vec<_>>()
+        {
+            if self
+                .slots
+                .iter()
+                .filter(|(sk, s)| (sk.2 >= 640) == large && matches!(s, Slot::Ready { .. }))
+                .count()
+                <= limit
+            {
+                break;
+            }
+            self.slots.remove(&k);
+        }
+    }
+
     /// Move decoded frames into textures. Call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        let mut added_large = false;
+        let mut added_small = false;
         while let Ok((key, result)) = self.rx.try_recv() {
             match result {
                 Decoded::Image(img) => {
+                    self.tick = self.tick.wrapping_add(1);
                     let name = format!("{}@{}x{}", key.0.display(), key.1, key.2);
                     let tex = ctx.load_texture(name, img, TextureOptions::LINEAR);
-                    self.slots.insert(key, Slot::Ready(tex));
+                    let large = key.2 >= 640;
+                    self.slots.insert(
+                        key,
+                        Slot::Ready {
+                            tex,
+                            last_used: self.tick,
+                        },
+                    );
+                    if large {
+                        added_large = true;
+                    } else {
+                        added_small = true;
+                    }
                 }
                 Decoded::Dropped => {
                     self.slots.remove(&key);
@@ -154,10 +214,16 @@ impl Frames {
                 }
             }
         }
+        if added_large {
+            self.evict_lru(true, MAX_LARGE_TEXTURES);
+        }
+        if added_small {
+            self.evict_lru(false, MAX_SMALL_TEXTURES);
+        }
     }
 
     /// The frame at `secs`, `width` pixels wide; requested in the background if needed.
-    /// Times are rounded to 0.1 s so nearby requests share a frame.
+    /// High-res viewer requests use 1 ms precision; thumbnails/filmstrips bucket to 0.1 s.
     pub fn get(
         &mut self,
         ctx: &egui::Context,
@@ -165,7 +231,7 @@ impl Frames {
         secs: f64,
         width: u32,
     ) -> Option<&TextureHandle> {
-        let ms = ((secs.max(0.0) * 10.0).round() as u64) * 100;
+        let ms = quantize_ms(secs, width);
         let key = (path.to_path_buf(), ms, width);
         if !self.slots.contains_key(&key) {
             self.start(ctx);
@@ -175,16 +241,30 @@ impl Frames {
             p.push(key.clone());
             self.queue.wake.notify_one();
         }
-        match self.slots.get(&key) {
-            Some(Slot::Ready(t)) => Some(t),
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        match self.slots.get_mut(&key) {
+            Some(Slot::Ready { tex, last_used }) => {
+                *last_used = tick;
+                Some(tex)
+            }
             _ => None,
         }
     }
 
-    pub fn failed(&self, path: &Path) -> bool {
-        self.slots
-            .iter()
-            .any(|(k, s)| k.0 == path && matches!(s, Slot::Failed))
+    pub fn failed_at(&self, path: &Path, secs: f64, width: u32) -> bool {
+        let key = (path.to_path_buf(), quantize_ms(secs, width), width);
+        matches!(self.slots.get(&key), Some(Slot::Failed))
+    }
+
+    pub fn evict_path(&mut self, path: &Path) {
+        self.slots.retain(|k, _| k.0 != path);
+        let mut p = self.queue.pending.lock().unwrap_or_else(|e| e.into_inner());
+        p.retain(|k| k.0 != path);
+    }
+
+    pub fn clear_failed(&mut self) {
+        self.slots.retain(|_, s| !matches!(s, Slot::Failed));
     }
 
     /// Paint the frame aspect-fit into `rect` (a placeholder while it loads).
@@ -194,7 +274,7 @@ impl Frames {
             return rect;
         }
         let ctx = ui.ctx().clone();
-        let failed = self.failed(path);
+        let failed = self.failed_at(path, secs, width);
         match self.get(&ctx, path, secs, width) {
             Some(tex) => paint_texture(ui.painter(), tex, rect, &View::default()),
             None => paint_placeholder(ui, rect, failed),
@@ -209,6 +289,22 @@ pub fn paint_texture(
     rect: Rect,
     view: &View,
 ) -> Rect {
+    let target_rect = if let Some((pw, ph)) = view.pad.filter(|&(pw, ph)| pw > 0 && ph > 0) {
+        let (pw, ph) = (pw as f32, ph as f32);
+        let s = (rect.width() / pw).min(rect.height() / ph);
+        let box_rect = Rect::from_center_size(rect.center(), Vec2::new(pw * s, ph * s));
+        painter.rect_filled(box_rect, 0.0, Color32::BLACK);
+        painter.rect_stroke(
+            box_rect,
+            0.0,
+            egui::Stroke::new(1.0, Color32::from_gray(55)),
+            egui::StrokeKind::Inside,
+        );
+        box_rect
+    } else {
+        rect
+    };
+
     let [tw, th] = tex.size();
     let (mut w, mut h) = (tw as f32, th as f32);
     if view.rotate % 180 == 90 {
@@ -216,8 +312,8 @@ pub fn paint_texture(
     }
     let (x0, y0, x1, y1) = view.crop_frac(w, h);
     let (w, h) = (w * (x1 - x0), h * (y1 - y0));
-    let s = (rect.width() / w).min(rect.height() / h);
-    let shown = Rect::from_center_size(rect.center(), Vec2::new(w * s, h * s));
+    let s = (target_rect.width() / w).min(target_rect.height() / h);
+    let shown = Rect::from_center_size(target_rect.center(), Vec2::new(w * s, h * s));
     let uv = view.uvs((x0, y0, x1, y1));
     let mut mesh = egui::Mesh::with_texture(tex.id());
     let corners = [
@@ -235,7 +331,11 @@ pub fn paint_texture(
     }
     mesh.indices.extend([0, 1, 2, 0, 2, 3]);
     painter.add(egui::Shape::mesh(mesh));
-    shown
+    if view.pad.is_some() {
+        target_rect
+    } else {
+        shown
+    }
 }
 
 /// A grey 16:9 box while a frame loads (or a video icon when it failed).
@@ -292,7 +392,10 @@ impl Waves {
             let slot = match img {
                 Some(img) => {
                     let name = format!("wave:{}", path.display());
-                    Slot::Ready(ctx.load_texture(name, img, TextureOptions::LINEAR))
+                    Slot::Ready {
+                        tex: ctx.load_texture(name, img, TextureOptions::LINEAR),
+                        last_used: 0,
+                    }
                 }
                 None => Slot::Failed,
             };
@@ -300,12 +403,20 @@ impl Waves {
         }
     }
 
+    pub fn evict_path(&mut self, path: &Path) {
+        self.slots.remove(path);
+    }
+
+    pub fn clear_failed(&mut self) {
+        self.slots.retain(|_, s| !matches!(s, Slot::Failed));
+    }
+
     pub fn get(&mut self, ctx: &egui::Context, path: &Path) -> Option<&TextureHandle> {
         if !self.slots.contains_key(path) {
             self.slots.insert(path.to_path_buf(), Slot::Loading);
             let (tx, path_buf, ctx) = (self.tx.clone(), path.to_path_buf(), ctx.clone());
             std::thread::spawn(move || {
-                let img = ffmpeg::waveform(&path_buf, 2400, 120, "0xB9AA92")
+                let img = ffmpeg::waveform(&path_buf, 2400, 120, "0xFFFFFF")
                     .ok()
                     .and_then(|png| image::load_from_memory(&png).ok())
                     .map(|img| {
@@ -320,7 +431,7 @@ impl Waves {
             });
         }
         match self.slots.get(path) {
-            Some(Slot::Ready(t)) => Some(t),
+            Some(Slot::Ready { tex, .. }) => Some(tex),
             _ => None,
         }
     }
@@ -334,6 +445,7 @@ pub struct View {
     pub flip_h: bool,
     pub flip_v: bool,
     pub crop: Option<(u32, u32)>,
+    pub pad: Option<(u32, u32)>,
 }
 
 impl View {

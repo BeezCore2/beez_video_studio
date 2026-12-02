@@ -62,8 +62,8 @@ impl TrimState {
                     ui,
                     &mut self.mode,
                     &[
-                        (TrimMode::Fast, "Fast (lossless)"),
-                        (TrimMode::Precise, "Frame-accurate"),
+                        (TrimMode::Fast, "Fast (copy)"),
+                        (TrimMode::Precise, "Frame-exact"),
                     ],
                 );
             });

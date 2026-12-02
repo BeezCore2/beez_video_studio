@@ -7,7 +7,9 @@ use crate::video::human_size;
 use crate::video::probe::{fmt_bitrate, fmt_fps};
 
 #[derive(Default)]
-pub struct InfoState;
+pub struct InfoState {
+    copied_at: Option<std::time::Instant>,
+}
 
 /// A metadata tag key as a label: `creation_time` → `Creation time`.
 fn tag_label(key: &str) -> String {
@@ -146,10 +148,23 @@ impl InfoState {
                 });
         }
         ui.add_space(10.0);
+        let recently_copied = self
+            .copied_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1500));
+        if recently_copied {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        } else {
+            self.copied_at = None;
+        }
+        let copy_label = if recently_copied {
+            labeled(I_CHECK, "Copied!")
+        } else {
+            labeled(I_COPY, "Copy as text")
+        };
         if ui
             .add(
-                egui::Button::new(labeled(I_COPY, "Copy as text"))
-                    .min_size(egui::Vec2::new(ui.available_width(), 30.0)),
+                egui::Button::new(copy_label).min_size(egui::Vec2::new(ui.available_width(), 30.0)),
             )
             .clicked()
         {
@@ -161,6 +176,7 @@ impl InfoState {
                 })
                 .collect();
             ui.ctx().copy_text(text);
+            self.copied_at = Some(std::time::Instant::now());
         }
         None
     }

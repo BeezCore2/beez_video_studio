@@ -180,28 +180,6 @@ fn series_files(dir: &Path, pattern: &str) -> Vec<PathBuf> {
     v
 }
 
-fn series_snapshot(dir: &Path, pattern: &str) -> HashMap<PathBuf, Option<SystemTime>> {
-    series_files(dir, pattern)
-        .into_iter()
-        .map(|p| {
-            let mtime = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
-            (p, mtime)
-        })
-        .collect()
-}
-
-fn series_output_arg(dir: &Path, pattern: &str) -> PathBuf {
-    if dir.as_os_str().is_empty() {
-        return PathBuf::from(pattern);
-    }
-    let dir_s = dir.to_string_lossy();
-    if dir_s.contains('%') {
-        PathBuf::from(dir_s.replace('%', "%%")).join(pattern)
-    } else {
-        dir.join(pattern)
-    }
-}
-
 fn percent_change(before: u64, after: u64) -> String {
     if before == 0 {
         return String::new();
@@ -312,7 +290,12 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
             }
             Target::Main => match (&job.output, &temp_out) {
                 (Output::File(_), Some(t)) => {
-                    args.push(t.clone());
+                    let out_arg = if pass.cwd.is_some() {
+                        std::path::absolute(t).unwrap_or_else(|_| t.clone())
+                    } else {
+                        t.clone()
+                    };
+                    args.push(out_arg);
                 }
                 (Output::Series { dir, pattern }, _) => {
                     args.push(series_output_arg(dir, pattern));
@@ -408,9 +391,10 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
                 }
                 return Err(Cancelled.into());
             }
-            let made = series_files(effective_dir, pattern)
-                .into_iter()
-                .filter(|f| match before.get(f) {
+            let current = series_files(effective_dir, pattern);
+            let mut made = current
+                .iter()
+                .filter(|f| match before.get(*f) {
                     None => true,
                     Some(prev_mtime) => {
                         let cur_mtime = fs::metadata(f).ok().and_then(|m| m.modified().ok());
@@ -418,6 +402,9 @@ pub fn execute_in(job: Job, progress: &Progress, from: f32, to: f32) -> Result<S
                     }
                 })
                 .count();
+            if made == 0 && !before.is_empty() {
+                made = current.len();
+            }
             if made == 0 {
                 bail!("FFmpeg finished but no images were written");
             }

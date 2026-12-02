@@ -151,11 +151,27 @@ impl App {
             .skip(1)
             .map(PathBuf::from)
             .filter(|p| p.is_file())
+            .map(|p| std::path::absolute(&p).unwrap_or(p))
             .collect();
         if !args.is_empty() {
             app.bin.import(args, &cc.egui_ctx);
         }
         app
+    }
+
+    fn import_paths(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if paths.is_empty() {
+            return;
+        }
+        let (changed, reloaded) = self.bin.import(paths, ctx);
+        for p in reloaded {
+            self.frames.evict_path(&p);
+            self.waves.evict_path(&p);
+        }
+        if changed {
+            self.player.stop();
+            self.player.clear();
+        }
     }
 
     fn caps(&self) -> Caps {
@@ -167,6 +183,7 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context, (label, job): Task) {
         self.player.stop();
+        self.compress.cancel_estimate();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let progress = Progress::default();
@@ -190,14 +207,28 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Engine::Checking(rx) = &self.engine {
             match rx.try_recv() {
-                Ok(Some((version, caps))) => self.engine = Engine::Ready { version, caps },
+                Ok(Some((version, caps))) => {
+                    self.engine = Engine::Ready { version, caps };
+                    self.bin.reload_failed(ctx);
+                    self.frames.clear_failed();
+                    self.waves.clear_failed();
+                }
                 Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.engine = Engine::Missing,
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         let Some(r) = &self.running else { return };
         let result = match r.rx.try_recv() {
-            Ok(Ok(msg)) => (Outcome::Done, msg),
+            Ok(Ok(msg)) => {
+                if let Some((_, path)) = msg.rsplit_once(" → ") {
+                    let out = PathBuf::from(path.trim());
+                    if out.is_file() && self.bin.reload_path(&out, ctx) {
+                        self.frames.evict_path(&out);
+                        self.waves.evict_path(&out);
+                    }
+                }
+                (Outcome::Done, msg)
+            }
             Ok(Err(e)) if is_cancelled(&e) => (
                 Outcome::Cancelled,
                 "Cancelled. Nothing was saved.".to_string(),
@@ -249,8 +280,11 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        // Not while typing in a text field.
-        if ctx.egui_wants_keyboard_input() || self.bin.selected().is_none() {
+        // Not while a modal is open, while typing in a text field, or before metadata loads.
+        if self.update.dialog_open()
+            || ctx.egui_wants_keyboard_input()
+            || self.bin.selected().and_then(|c| c.info()).is_none()
+        {
             return;
         }
         // Consume the keys so a focused button doesn't also react to them.
@@ -306,7 +340,7 @@ impl App {
             ui.add_space(18.0);
             if ui.button(labeled(I_IMPORT, "Import media")).clicked() {
                 let files = pick_files("Videos and audio", &media_ext());
-                self.bin.import(files, ui.ctx());
+                self.import_paths(files, ui.ctx());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme_toggle(ui);
@@ -374,57 +408,96 @@ impl App {
     /// The viewer area when nothing is imported yet.
     fn empty_state(&mut self, ui: &mut egui::Ui) -> Option<Task> {
         let mut t = None;
-        ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.12).max(10.0));
-            t = self.engine_card(ui);
-            ui.add_space(16.0);
-            ui.set_max_width(640.0);
-            if drop_zone(ui, 200.0, "Import media to start", "Click to browse, or drop videos and audio files here") {
-                let files = pick_files("Videos and audio", &media_ext());
-                self.bin.import(files, ui.ctx());
-            }
-            ui.add_space(12.0);
-            caption(ui, "Space to play.   I and O mark In and Out.   ← and → step one frame.   Home and End jump to In and Out.");
-        });
+        let missing = matches!(self.engine, Engine::Missing);
+        egui::ScrollArea::vertical()
+            .id_salt("empty_state")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    let top_space = if missing {
+                        (ui.available_height() * 0.05).max(8.0)
+                    } else {
+                        (ui.available_height() * 0.12).max(10.0)
+                    };
+                    ui.add_space(top_space);
+                    t = self.engine_card(ui);
+                    ui.add_space(16.0);
+                    ui.set_max_width(640.0);
+                    let dz_h = if missing || ui.available_height() < 260.0 {
+                        150.0
+                    } else {
+                        200.0
+                    };
+                    if drop_zone(
+                        ui,
+                        dz_h,
+                        "Import media to start",
+                        "Click to browse, or drop videos and audio files here",
+                    ) {
+                        let files = pick_files("Videos and audio", &media_ext());
+                        self.import_paths(files, ui.ctx());
+                    }
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::Label::new(
+                            secondary(
+                                ui,
+                                "Space to play.   I and O mark In and Out.   ← and → step one frame.   Home and End jump to In and Out.",
+                            )
+                            .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
         t
     }
 
     fn tool_rail(&mut self, ui: &mut egui::Ui) {
         let p = Palette::current(ui);
-        ui.add_space(6.0);
-        for t in Tool::ALL {
-            let selected = self.tool == t;
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-            let painter = ui.painter();
-            if selected {
-                painter.rect_filled(
-                    rect.shrink2(Vec2::new(5.0, 2.0)),
-                    6.0,
-                    p.accent.gamma_multiply(if p.dark { 0.25 } else { 0.18 }),
-                );
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        rect.left_center() - Vec2::new(0.0, 10.0),
-                        Vec2::new(3.0, 20.0),
-                    ),
-                    2.0,
-                    p.accent,
-                );
-            } else if resp.hovered() {
-                painter.rect_filled(rect.shrink2(Vec2::new(5.0, 2.0)), 6.0, p.card_hover);
-            }
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                t.icon(),
-                FontId::proportional(18.0),
-                if selected { p.accent } else { p.text2 },
-            );
-            if resp.on_hover_text(t.name()).clicked() {
-                self.tool = t;
-            }
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("tool_rail")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for t in Tool::ALL {
+                    let selected = self.tool == t;
+                    let (rect, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+                    let painter = ui.painter();
+                    if selected {
+                        painter.rect_filled(
+                            rect.shrink2(Vec2::new(5.0, 2.0)),
+                            6.0,
+                            p.accent.gamma_multiply(if p.dark { 0.25 } else { 0.18 }),
+                        );
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                rect.left_center() - Vec2::new(0.0, 9.0),
+                                Vec2::new(3.0, 18.0),
+                            ),
+                            2.0,
+                            p.accent,
+                        );
+                    } else if resp.hovered() {
+                        painter.rect_filled(rect.shrink2(Vec2::new(5.0, 2.0)), 6.0, p.card_hover);
+                    }
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        t.icon(),
+                        FontId::proportional(17.0),
+                        if selected { p.accent } else { p.text2 },
+                    );
+                    if resp.on_hover_text(t.name()).clicked() {
+                        if self.tool == Tool::Compress && t != Tool::Compress {
+                            self.compress.cancel_estimate();
+                        }
+                        self.tool = t;
+                    }
+                }
+            });
     }
 
     /// Status bar: job progress or the last result on the left, engine and version right.
@@ -445,12 +518,18 @@ impl App {
                 if let Some(f) = pr.fraction() {
                     ui.add(
                         egui::ProgressBar::new(f)
-                            .desired_width(180.0)
+                            .desired_width(140.0)
                             .desired_height(6.0)
                             .fill(p.accent)
                             .corner_radius(3.0),
                     );
                     ui.label(format!("{:.0}%", f * 100.0));
+                }
+                if ui
+                    .add_enabled(!cancelling, egui::Button::new(labeled(I_CLOSE, "Cancel")))
+                    .clicked()
+                {
+                    pr.cancel();
                 }
                 let stage = pr.stage();
                 ui.add(
@@ -460,12 +539,6 @@ impl App {
                     ))
                     .truncate(),
                 );
-                if ui
-                    .add_enabled(!cancelling, egui::Button::new(labeled(I_CLOSE, "Cancel")))
-                    .clicked()
-                {
-                    pr.cancel();
-                }
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(100));
                 return;
@@ -496,13 +569,17 @@ impl App {
                     {
                         let _ = show_in_folder(&out, &dir);
                     }
-                    if out.is_file()
+                    let is_media = out.is_file()
+                        && out
+                            .extension()
+                            .is_some_and(|e| media_ext().iter().any(|m| e.eq_ignore_ascii_case(m)));
+                    if is_media
                         && ui
                             .small_button(labeled(I_ADD, "Add to media"))
                             .on_hover_text("Import the result into the media bin")
                             .clicked()
                     {
-                        self.bin.import(vec![out.clone()], ui.ctx());
+                        self.import_paths(vec![out.clone()], ui.ctx());
                     }
                 }
                 if icon_button(ui, true, I_CLOSE, "Dismiss") {
@@ -597,6 +674,7 @@ impl eframe::App for App {
         // Playback moves the playhead; stop at the Out point when a range is set.
         if let Some(t) = self.player.poll(&ctx)
             && let Some(c) = self.bin.selected_mut()
+            && c.path().is_some_and(|p| self.player.is_playing(p))
         {
             c.playhead = t.min(c.duration());
             if c.has_range() && t >= c.range_out {
@@ -615,8 +693,7 @@ impl eframe::App for App {
                     .collect()
             });
             if !dropped.is_empty() {
-                self.player.stop();
-                self.bin.import(dropped, &ctx);
+                self.import_paths(dropped, &ctx);
             }
             self.shortcuts(&ctx);
         }
@@ -644,14 +721,18 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let w = ui.available_width();
+                    let footer_w = (w * 0.42).clamp(160.0, 420.0);
+                    let status_w = (w - footer_w - 8.0).max(120.0);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(w * 0.62, 30.0),
+                        Vec2::new(status_w, 30.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| self.status_bar(ui),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.update.footer(ui, &footer, self.running.is_some());
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(footer_w, 30.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| self.update.footer(ui, &footer, self.running.is_some()),
+                    );
                 });
             });
 
@@ -679,17 +760,30 @@ impl eframe::App for App {
                 }
             });
 
+        let vw = ctx.content_rect().width().max(900.0);
+        let bin_max = (vw - 54.0 - 280.0 - 260.0).clamp(190.0, 440.0);
+        let insp_max = (vw - 54.0 - 190.0 - 260.0).clamp(280.0, 520.0);
+
         egui::Panel::left("bin")
             .resizable(true)
             .default_size(250.0)
-            .size_range(190.0..=440.0)
+            .size_range(190.0..=bin_max)
             .frame(
                 egui::Frame::new()
                     .fill(panel)
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| {
-                if self.bin.ui(ui, &mut self.frames) {
+                let ev = self.bin.ui(ui, &mut self.frames);
+                if let Some(removed) = ev.removed {
+                    self.frames.evict_path(&removed);
+                    self.waves.evict_path(&removed);
+                }
+                for p in ev.reloaded {
+                    self.frames.evict_path(&p);
+                    self.waves.evict_path(&p);
+                }
+                if ev.selection_changed {
                     self.player.stop();
                     self.player.clear();
                 }
@@ -704,7 +798,7 @@ impl eframe::App for App {
         egui::Panel::right("inspector")
             .resizable(true)
             .default_size(330.0)
-            .size_range(280.0..=520.0)
+            .size_range(280.0..=insp_max)
             .frame(
                 egui::Frame::new()
                     .fill(panel)
@@ -814,7 +908,7 @@ impl eframe::App for App {
                 Align2::CENTER_CENTER,
                 format!("{I_IMPORT}   Drop to import into the media bin"),
                 FontId::new(26.0, semibold()),
-                p.accent,
+                Palette::of(true).accent,
             );
         }
 

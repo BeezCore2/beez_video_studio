@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::codec::{
-    Args, Backend, Container, Rate, Speed, VideoCodec, crop_to_ratio, even, fit_inside,
+    Args, AudioCodec, Backend, Container, Rate, Speed, VideoCodec, crop_to_ratio, even, fit_inside,
     fit_short_side, keep_ten_bit,
 };
 use super::compress::{AudioMode, audio_args, input};
@@ -16,16 +16,44 @@ use super::probe::{MediaInfo, fmt_time};
 /// Quality used when an edit has to re-encode: visually lossless.
 pub const EDIT_CRF: u8 = 18;
 
-/// The container implied by the output file's extension (MP4 when unknown).
-pub fn container_for(out: &Path) -> Container {
+/// The container implied by the output file's extension, if recognized.
+pub fn container_opt(out: &Path) -> Option<Container> {
     out.extension()
         .and_then(|e| Container::from_ext(&e.to_string_lossy()))
-        .unwrap_or(Container::Mp4)
+}
+
+/// The container implied by the output file's extension (MP4 when unknown).
+pub fn container_for(out: &Path) -> Container {
+    container_opt(out).unwrap_or(Container::Mp4)
+}
+
+/// Muxing arguments only when `out` uses a recognized container (avoids `-movflags` on audio/raw files).
+pub fn mux_args_for(out: &Path, encoder: Option<&str>) -> Args {
+    match container_opt(out) {
+        Some(c) => c.mux_args(encoder),
+        None => Args::new(),
+    }
+}
+
+fn audio_codec_for(info: &MediaInfo, out: &Path) -> AudioCodec {
+    if (!info.has_video() || container_opt(out).is_none())
+        && let Some(c) = super::audio::codec_for_ext(out)
+    {
+        return c;
+    }
+    container_for(out).default_audio()
+}
+
+fn even_scale_needed(info: &MediaInfo) -> bool {
+    info.video.as_ref().is_some_and(|v| {
+        let (w, h) = v.display_size();
+        w % 2 != 0 || h % 2 != 0
+    })
 }
 
 /// The codec to re-encode with: the source's codec when we have an encoder for it and the
 /// container takes it (so an H.265 clip stays H.265), otherwise the container's default.
-fn reencode_codec(info: &MediaInfo, c: Container) -> VideoCodec {
+pub fn reencode_codec(info: &MediaInfo, c: Container) -> VideoCodec {
     let src = info.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("");
     VideoCodec::ALL
         .into_iter()
@@ -51,8 +79,7 @@ fn video_encode(
     (args, codec.encoder(backend))
 }
 
-fn audio_encode(c: Container) -> Args {
-    let codec = c.default_audio();
+fn audio_encode_codec(codec: AudioCodec) -> Args {
     let mut a = codec.args(192);
     if let Some(f) = codec.filter() {
         a.pair("-af", f);
@@ -99,6 +126,30 @@ pub fn build_trim(info: &MediaInfo, out: &Path, o: &TrimOptions, caps: &Caps) ->
             bail!("That would remove the whole video.");
         }
         if at_start || at_end {
+            if at_start && dur <= 0.0 {
+                // Unknown total duration: drop 0..end and keep everything from `end` onward.
+                let mut a = Args::new();
+                a.pair("-ss", format!("{end:.3}"));
+                a.push("-i").push(&info.path);
+                let mut encoder = None;
+                if info.video.is_some() {
+                    let (v, e) = video_encode(info, c, caps, Backend::Cpu);
+                    a.pair("-map", "0:V:0");
+                    if even_scale_needed(info) {
+                        a.pair("-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2");
+                    }
+                    a.extend(v);
+                    encoder = e;
+                }
+                if info.has_audio() {
+                    a.pair("-map", "0:a?")
+                        .extend(audio_encode_codec(audio_codec_for(info, out)));
+                }
+                a.extend(mux_args_for(out, encoder.as_deref()));
+                let job = Job::new(Output::File(out.to_path_buf()), "Saved");
+                let stage = format!("Removing 0:00 – {}", fmt_time(end, false));
+                return Ok(job.pass(Pass::new(a, stage, 0.0)));
+            }
             // Removing an edge is the same as keeping the rest.
             let keep = if at_start {
                 TrimOptions {
@@ -138,15 +189,20 @@ pub fn build_trim(info: &MediaInfo, out: &Path, o: &TrimOptions, caps: &Caps) ->
         TrimMode::Precise => {
             if info.video.is_some() {
                 let (v, e) = video_encode(info, c, caps, Backend::Cpu);
-                a.pair("-map", "0:v:0").extend(v);
+                a.pair("-map", "0:V:0");
+                if even_scale_needed(info) {
+                    a.pair("-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2");
+                }
+                a.extend(v);
                 encoder = e;
             }
             if info.has_audio() {
-                a.pair("-map", "0:a?").extend(audio_encode(c));
+                a.pair("-map", "0:a?")
+                    .extend(audio_encode_codec(audio_codec_for(info, out)));
             }
         }
     }
-    a.extend(c.mux_args(encoder.as_deref()));
+    a.extend(mux_args_for(out, encoder.as_deref()));
     let job = Job::new(Output::File(out.to_path_buf()), "Saved");
     let stage = format!(
         "Trimming {} – {}",
@@ -167,6 +223,9 @@ fn build_cut_out(
 ) -> Result<Job> {
     let has_v = info.has_video();
     let has_a = info.has_audio();
+    let acodec = audio_codec_for(info, out);
+    let audio_filter = has_a.then(|| acodec.filter()).flatten();
+    let even_scale = has_v && even_scale_needed(info);
     let mut g = Vec::new();
     let mut pairs = String::new();
     for (i, range) in [format!("end={start:.3}"), format!("start={end:.3}")]
@@ -174,7 +233,7 @@ fn build_cut_out(
         .enumerate()
     {
         if has_v {
-            g.push(format!("[0:v:0]trim={range},setpts=PTS-STARTPTS[v{i}]"));
+            g.push(format!("[0:V:0]trim={range},setpts=PTS-STARTPTS[v{i}]"));
             pairs.push_str(&format!("[v{i}]"));
         }
         if has_a {
@@ -184,15 +243,25 @@ fn build_cut_out(
     }
     let mut outs = String::new();
     if has_v {
-        outs.push_str("[v]");
+        outs.push_str(if even_scale { "[vraw]" } else { "[v]" });
     }
     if has_a {
-        outs.push_str("[a]");
+        outs.push_str(if audio_filter.is_some() {
+            "[araw]"
+        } else {
+            "[a]"
+        });
     }
     g.push(format!(
         "{pairs}concat=n=2:v={}:a={}{outs}",
         has_v as u8, has_a as u8
     ));
+    if even_scale {
+        g.push("[vraw]scale=trunc(iw/2)*2:trunc(ih/2)*2[v]".to_string());
+    }
+    if let Some(af) = audio_filter {
+        g.push(format!("[araw]{af}[a]"));
+    }
 
     let mut a = input(&info.path);
     a.pair("-filter_complex", g.join(";"));
@@ -203,10 +272,14 @@ fn build_cut_out(
         encoder = e;
     }
     if has_a {
-        a.pair("-map", "[a]").extend(audio_encode(c));
+        a.pair("-map", "[a]").extend(acodec.args(192));
     }
-    a.extend(c.mux_args(encoder.as_deref()));
-    let length = (info.duration - (end - start)).max(0.0);
+    a.extend(mux_args_for(out, encoder.as_deref()));
+    let length = if info.duration > 0.0 {
+        (info.duration - (end - start)).max(0.0)
+    } else {
+        0.0
+    };
     let job = Job::new(Output::File(out.to_path_buf()), "Saved");
     let stage = format!(
         "Removing {} – {}",
@@ -240,7 +313,7 @@ pub fn join_mismatch(clips: &[MediaInfo]) -> Option<String> {
                 fv.codec.to_uppercase()
             ));
         }
-        if v.display_size() != fv.display_size() {
+        if (v.width, v.height) != (fv.width, fv.height) || v.rotation != fv.rotation {
             let (w, h) = v.display_size();
             return Some(format!("{name} is {w}×{h}"));
         }
@@ -252,10 +325,10 @@ pub fn join_mismatch(clips: &[MediaInfo]) -> Option<String> {
         if c.audio.len() != first.audio.len() {
             return Some(format!("{name} has a different number of audio tracks"));
         }
-        if let (Some(a), Some(b)) = (c.audio.first(), first.audio.first())
-            && (a.codec != b.codec || a.sample_rate != b.sample_rate || a.channels != b.channels)
-        {
-            return Some(format!("{name} has different audio"));
+        for (a, b) in c.audio.iter().zip(&first.audio) {
+            if a.codec != b.codec || a.sample_rate != b.sample_rate || a.channels != b.channels {
+                return Some(format!("{name} has different audio"));
+            }
         }
     }
     None
@@ -282,12 +355,18 @@ pub fn build_join(
     let c = container_for(out);
     let mut job = Job::new(Output::File(out.to_path_buf()), "Joined");
 
-    if !force_reencode && join_mismatch(clips).is_none() {
+    let fv = clips[0].video.as_ref().expect("checked above");
+    let copy_ok = container_opt(out).is_some()
+        && c.accepts_video(&fv.codec)
+        && clips[0].audio.iter().all(|a| c.accepts_audio(&a.codec));
+
+    if !force_reencode && copy_ok && join_mismatch(clips).is_none() {
         // Lossless: the concat demuxer reads the files one after another.
         let list: PathBuf = temp_prefix("join").with_extension("txt");
         let mut text = String::from("ffconcat version 1.0\n");
         for clip in clips {
-            text.push_str(&format!("file {}\n", concat_quote(&clip.path)));
+            let abs = std::path::absolute(&clip.path).unwrap_or_else(|_| clip.path.clone());
+            text.push_str(&format!("file {}\n", concat_quote(&abs)));
         }
         std::fs::write(&list, text).context("Could not write the list of clips")?;
         let mut a = Args::new();
@@ -299,14 +378,13 @@ pub fn build_join(
             .pair("-map", "0:a?")
             .pair("-c", "copy");
         let codec = clips[0].video.as_ref().map(|v| v.codec.clone());
-        a.extend(c.mux_args(codec.as_deref()));
+        a.extend(mux_args_for(out, codec.as_deref()));
         job.temp.push(list);
         return Ok(job.pass(Pass::new(a, "Joining (no quality loss)", total)));
     }
 
     // Re-encode: scale every clip into the first clip's frame (letterboxed, never
     // stretched), one frame rate, one audio format, then the concat filter.
-    let fv = clips[0].video.as_ref().expect("checked above");
     let (w, h) = fv.display_size();
     let (w, h) = (even(w as f64), even(h as f64));
     let fps = if fv.fps > 0.0 {
@@ -325,7 +403,7 @@ pub fn build_join(
     let mut pairs = String::new();
     for (i, clip) in clips.iter().enumerate() {
         g.push(format!(
-            "[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,\
+            "[{i}:V:0]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,\
              pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps:.3},format=yuv420p[v{i}]"
         ));
         pairs.push_str(&format!("[v{i}]"));
@@ -360,7 +438,7 @@ pub fn build_join(
     if any_audio {
         a.pair("-map", "[a]").extend(c.default_audio().args(192));
     }
-    a.extend(c.mux_args(codec.encoder(backend).as_deref()));
+    a.extend(mux_args_for(out, codec.encoder(backend).as_deref()));
     Ok(job.pass(Pass::new(a, format!("Joining {n} clips"), total)))
 }
 
@@ -476,6 +554,11 @@ pub fn transform_filters(w: u32, h: u32, o: &TransformOptions) -> (Vec<String>, 
     (f, (w, h))
 }
 
+pub fn fmt_speed(factor: f64) -> String {
+    let s = format!("{factor:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 pub fn build_transform(
     info: &MediaInfo,
     out: &Path,
@@ -488,32 +571,39 @@ pub fn build_transform(
     let c = container_for(out);
     let job = Job::new(Output::File(out.to_path_buf()), "Saved");
 
-    if o.rotation_only() && matches!(c, Container::Mp4 | Container::Mov | Container::Mkv) {
+    let copy_ok = container_opt(out).is_some()
+        && matches!(c, Container::Mp4 | Container::Mov | Container::Mkv)
+        && c.accepts_video(&v.codec)
+        && info.audio.iter().all(|a| c.accepts_audio(&a.codec));
+    if o.rotation_only() && copy_ok {
         // Lossless: rewrite the display-rotation metadata. FFmpeg's value is
         // counter-clockwise and replaces the current one, so combine both.
         let ccw = (v.rotation - o.rotate as i32).rem_euclid(360);
         let mut a = Args::new();
         a.pair("-display_rotation", ccw.to_string());
         a.push("-i").push(&info.path);
-        a.pair("-map", "0:v:0")
+        a.pair("-map", "0:V:0")
             .pair("-map", "0:a?")
             .pair("-c", "copy");
-        a.extend(c.mux_args(Some(&v.codec)));
+        a.extend(mux_args_for(out, Some(&v.codec)));
         return Ok(job.pass(Pass::new(a, "Rotating (no quality loss)", info.duration)));
     }
 
     let (w, h) = v.display_size();
-    let (filters, _) = transform_filters(w, h, o);
+    let (mut filters, (ow, oh)) = transform_filters(w, h, o);
     if filters.is_empty() {
         bail!("Choose a change first: a new size, rotation, flip, crop or frame rate.");
     }
+    if ow % 2 != 0 || oh % 2 != 0 {
+        filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+    }
     let mut a = input(&info.path);
-    a.pair("-map", "0:v:0").pair("-vf", filters.join(","));
+    a.pair("-map", "0:V:0").pair("-vf", filters.join(","));
     let (venc, enc) = video_encode(info, c, caps, o.backend);
     a.extend(venc);
     let (audio, _) = audio_args(info, AudioMode::Keep, c);
     a.extend(audio);
-    a.extend(c.mux_args(enc.as_deref()));
+    a.extend(mux_args_for(out, enc.as_deref()));
     Ok(job.pass(Pass::new(a, "Transforming", info.duration)))
 }
 
@@ -568,18 +658,27 @@ pub fn build_speed(info: &MediaInfo, out: &Path, o: &SpeedOptions, caps: &Caps) 
     if (o.factor - 1.0).abs() < 1e-6 {
         bail!("The speed is 1×, so nothing would change.");
     }
+    if !info.has_video() && (!info.has_audio() || o.mute) {
+        bail!("There is no video or audio left to save.");
+    }
     let c = container_for(out);
     let mut a = input(&info.path);
     let mut enc = None;
     if info.has_video() {
-        a.pair("-map", "0:v:0")
-            .pair("-vf", format!("setpts=PTS/{}", o.factor));
+        let mut vf = format!("setpts=PTS/{}", o.factor);
+        if even_scale_needed(info) {
+            vf.push_str(",scale=trunc(iw/2)*2:trunc(ih/2)*2");
+        }
+        a.pair("-map", "0:V:0").pair("-vf", vf);
         let (venc, e) = video_encode(info, c, caps, o.backend);
         a.extend(venc);
         enc = e;
     }
     if info.has_audio() && !o.mute {
-        let sr = info.audio[0].sample_rate.max(8000);
+        let sr = match info.audio[0].sample_rate {
+            0 => 48000,
+            r => r.max(8000),
+        };
         let mut chain: Vec<String> = if o.keep_pitch {
             atempo_chain(o.factor)
                 .iter()
@@ -591,7 +690,7 @@ pub fn build_speed(info: &MediaInfo, out: &Path, o: &SpeedOptions, caps: &Caps) 
                 format!("aresample={sr}"),
             ]
         };
-        let codec = c.default_audio();
+        let codec = audio_codec_for(info, out);
         if let Some(f) = codec.filter() {
             chain.push(f.to_string());
         }
@@ -600,11 +699,11 @@ pub fn build_speed(info: &MediaInfo, out: &Path, o: &SpeedOptions, caps: &Caps) 
     } else {
         a.push("-an");
     }
-    a.extend(c.mux_args(enc.as_deref()));
+    a.extend(mux_args_for(out, enc.as_deref()));
     let job = Job::new(Output::File(out.to_path_buf()), "Saved");
     Ok(job.pass(Pass::new(
         a,
-        format!("Changing speed to {}×", o.factor),
+        format!("Changing speed to {}×", fmt_speed(o.factor)),
         info.duration / o.factor,
     )))
 }
@@ -696,10 +795,17 @@ mod tests {
         };
         let job = build_trim(&i, Path::new("o.mp4"), &o, &Caps::default()).unwrap();
         let fc = arg_after(&job.passes[0].args, "-filter_complex");
-        assert!(fc.contains("[0:v:0]trim=end=3.000,setpts=PTS-STARTPTS[v0]"));
+        assert!(fc.contains("[0:V:0]trim=end=3.000,setpts=PTS-STARTPTS[v0]"));
         assert!(fc.contains("[0:a:0]atrim=start=4.000,asetpts=PTS-STARTPTS[a1]"));
         assert!(fc.ends_with("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"));
         assert_eq!(job.passes[0].duration, 9.0);
+
+        // WebM cut-out must keep audio format filters inside -filter_complex (no -af alongside it).
+        let webm_job = build_trim(&i, Path::new("o.webm"), &o, &Caps::default()).unwrap();
+        let webm_args = &webm_job.passes[0].args;
+        assert!(!webm_args.has("-af"));
+        let webm_fc = arg_after(webm_args, "-filter_complex");
+        assert!(webm_fc.contains("aformat="), "{webm_fc}");
 
         // Removing the beginning = keeping the rest.
         let o = TrimOptions {
@@ -730,7 +836,7 @@ mod tests {
         let a = &job.passes[0].args;
         assert!(a.has_pair("-f", "concat") && a.has_pair("-c", "copy"));
         let list = std::fs::read_to_string(&job.temp[0]).unwrap();
-        assert!(list.contains("file 'b'\\''s.mp4'"), "{list}");
+        assert!(list.contains("b'\\''s.mp4'"), "{list}");
         assert_eq!(job.passes[0].duration, 20.0);
         let _ = std::fs::remove_file(&job.temp[0]);
     }
@@ -746,7 +852,7 @@ mod tests {
         let a = &job.passes[0].args;
         assert!(a.has_pair("-i", "anullsrc=r=48000:cl=stereo"));
         let fc = arg_after(a, "-filter_complex");
-        assert!(fc.contains("[1:v:0]scale=1920:1080:force_original_aspect_ratio=decrease"));
+        assert!(fc.contains("[1:V:0]scale=1920:1080:force_original_aspect_ratio=decrease"));
         assert!(
             fc.contains("[2:a:0]aformat"),
             "silence for the silent clip: {fc}"

@@ -31,6 +31,7 @@ pub fn lock_wgpu_startup() -> Option<File> {
     let _ = fs::create_dir_all(data_dir());
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path())

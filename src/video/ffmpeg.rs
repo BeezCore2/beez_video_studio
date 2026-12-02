@@ -463,7 +463,7 @@ pub fn grab_frame(path: &Path, secs: f64, width: u32) -> Result<Vec<u8>> {
         ])
         .arg("-i")
         .arg(path)
-        .args(["-frames:v", "1", "-an", "-sn", "-vf"])
+        .args(["-map", "0:V:0", "-frames:v", "1", "-an", "-sn", "-vf"])
         .arg(format!("scale={width}:-2:flags=bilinear"))
         .args(["-f", "image2pipe", "-c:v", "png", "-"])
         .stdout(Stdio::piped())

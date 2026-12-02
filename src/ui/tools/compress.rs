@@ -222,6 +222,18 @@ impl Default for CompressState {
 }
 
 impl CompressState {
+    pub fn cancel_estimate(&mut self) {
+        let incomplete =
+            self.estimate.key.as_ref().is_some_and(|(_, paths)| {
+                paths.iter().any(|p| !self.estimate.results.contains_key(p))
+            });
+        self.estimate.cancel();
+        if incomplete {
+            self.estimate.key = None;
+            self.estimate.changed_at = None;
+        }
+    }
+
     fn options(&self) -> Options {
         let mut o = self.opts.clone();
         o.mode = match self.level {
@@ -235,7 +247,10 @@ impl CompressState {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, cx: &Ctx) -> Option<Task> {
-        let info = require(ui, cx, true)?.clone();
+        let Some(info) = require(ui, cx, true).cloned() else {
+            self.cancel_estimate();
+            return None;
+        };
         let videos = cx.videos();
         let all = apply_to(ui, &mut self.all, videos.len());
         let targets: Vec<MediaInfo> = if all { videos } else { vec![info.clone()] };
@@ -247,12 +262,18 @@ impl CompressState {
             .map(|(i, (n, d, _))| (Level::Preset(i), *n, *d))
             .collect();
         items.push((Level::Target, "Target size", "An exact file size in MB"));
+        let prev_level = self.level;
         if choice_list(ui, &mut self.level, &items) {
-            self.opts.resolution = if self.level == Level::Target {
-                Resolution::Auto
-            } else {
-                Resolution::Original
-            };
+            if prev_level != Level::Target && self.level == Level::Target {
+                if self.opts.resolution == Resolution::Original {
+                    self.opts.resolution = Resolution::Auto;
+                }
+            } else if prev_level == Level::Target
+                && self.level != Level::Target
+                && self.opts.resolution == Resolution::Auto
+            {
+                self.opts.resolution = Resolution::Original;
+            }
         }
         if self.level == Level::Target {
             field(
@@ -279,7 +300,8 @@ impl CompressState {
                             .clicked()
                         {
                             self.target_mb =
-                                (info.size as f64 / 1024.0 / 1024.0 / 2.0 * 10.0).round() / 10.0;
+                                ((info.size as f64 / 1024.0 / 1024.0 / 2.0 * 10.0).round() / 10.0)
+                                    .max(0.5);
                         }
                     });
                 },
@@ -288,9 +310,10 @@ impl CompressState {
 
         // What the settings mean, and the expected size.
         let opts = self.options();
-        let (_, audio_bps) =
-            compress::audio_args(&info, opts.audio, compress::container(opts.codec));
-        match compress::plan(&info, &opts, audio_bps) {
+        let container = compress::container(opts.codec);
+        let (_, audio_bps) = compress::audio_args(&info, opts.audio, container);
+        let single_plan = compress::plan(&info, &opts, audio_bps);
+        match &single_plan {
             Ok(plan) => {
                 let mut parts = Vec::new();
                 if let Some(bps) = plan.video_bps {
@@ -305,6 +328,36 @@ impl CompressState {
             }
             Err(e) => error_note(ui, &e.to_string()),
         }
+        let plan_ok = if targets.len() <= 1 {
+            single_plan.is_ok()
+        } else {
+            let valid = targets
+                .iter()
+                .filter(|t| {
+                    let (_, abps) = compress::audio_args(t, opts.audio, container);
+                    compress::plan(t, &opts, abps).is_ok()
+                })
+                .count();
+            if valid == 0 {
+                error_note(
+                    ui,
+                    "None of the selected clips can use these target-size settings.",
+                );
+                false
+            } else {
+                if valid < targets.len() {
+                    error_note(
+                        ui,
+                        &format!(
+                            "{} of {} clips cannot use this target size and will be skipped if run.",
+                            targets.len() - valid,
+                            targets.len()
+                        ),
+                    );
+                }
+                true
+            }
+        };
         group(ui, "Estimated result");
         let key = (
             opts.clone(),
@@ -386,16 +439,16 @@ impl CompressState {
         } else {
             "Compress & save…".into()
         };
-        if action_button(ui, n > 0, &labeled(I_SAVE, &label)) {
+        if action_button(ui, n > 0 && plan_ok, &labeled(I_SAVE, &label)) {
             let ext = compress::container(opts.codec).ext();
             let caps = cx.caps.clone();
             if n == 1 {
                 let out = save_as(Some(&info.path), "compressed", ext)?;
-                self.estimate.cancel();
+                self.cancel_estimate();
                 return job_task("Compressing", compress::build(&info, &out, &opts, &caps));
             }
             let dir = pick_folder(Some(&info.path))?;
-            self.estimate.cancel();
+            self.cancel_estimate();
             let items = batch_outputs(targets, &dir, "compressed", |_| ext.to_string());
             return batch_task("Compressing", "Compressed", items, move |i, out| {
                 compress::build(i, out, &opts, &caps)

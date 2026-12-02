@@ -25,9 +25,11 @@ impl JoinState {
         for (i, c) in clips.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(secondary(ui, format!("{}.", i + 1)));
-                ui.add(egui::Label::new(file_name(&c.path)).truncate());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     caption(ui, &fmt_time(c.duration, false));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(file_name(&c.path)).truncate());
+                    });
                 });
             });
         }
@@ -68,7 +70,7 @@ impl JoinState {
         ) {
             let lossless = !self.force_reencode && edit::join_mismatch(&clips).is_none();
             let ext = if lossless {
-                same_ext_or(&clips[0], "mp4")
+                stream_copy_ext(&clips[0])
             } else {
                 "mp4".into()
             };

@@ -268,13 +268,8 @@ pub fn labeled(icon: &str, text: &str) -> String {
 /// Filled accent button (the "primary action").
 pub fn accent_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     let p = Palette::current(ui);
-    let fill = if enabled {
-        p.accent
-    } else {
-        p.accent.gamma_multiply(0.4)
-    };
     let btn = egui::Button::new(strong(text).color(p.on_accent))
-        .fill(fill)
+        .fill(p.accent)
         .stroke(Stroke::NONE)
         .corner_radius(4.0)
         .min_size(Vec2::new(140.0, 34.0));
@@ -312,7 +307,7 @@ pub fn drop_zone(ui: &mut egui::Ui, height: f32, title: &str, subtitle: &str) ->
     );
     let dragging_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let active = resp.hovered() || dragging_files;
-    let painter = ui.painter();
+    let painter = ui.painter_at(rect);
     painter.rect_filled(
         rect,
         8.0,
@@ -345,54 +340,79 @@ pub fn drop_zone(ui: &mut egui::Ui, height: f32, title: &str, subtitle: &str) ->
         6.0,
     ));
 
+    let wrap_w = (rect.width() - 24.0).max(40.0);
     let compact = height < 100.0;
     if compact {
-        // One line: icon, title and subtitle side by side.
+        // One line when it fits, otherwise wrap cleanly inside the box.
         let text = format!("{I_UPLOAD}   {title}");
         let g1 = painter.layout_no_wrap(
-            text,
+            text.clone(),
             FontId::new(14.0, semibold()),
             if active { p.accent } else { p.text },
         );
         let g2 = painter.layout_no_wrap(subtitle.to_string(), FontId::proportional(12.0), p.text2);
         let total = g1.size().x + 14.0 + g2.size().x;
-        let x = rect.center().x - total / 2.0;
-        painter.galley(
-            egui::pos2(x, rect.center().y - g1.size().y / 2.0),
-            g1.clone(),
-            p.text,
-        );
-        painter.galley(
-            egui::pos2(x + g1.size().x + 14.0, rect.center().y - g2.size().y / 2.0),
-            g2,
-            p.text2,
-        );
+        if total <= wrap_w {
+            let x = rect.center().x - total / 2.0;
+            painter.galley(
+                egui::pos2(x, rect.center().y - g1.size().y / 2.0),
+                g1.clone(),
+                p.text,
+            );
+            painter.galley(
+                egui::pos2(x + g1.size().x + 14.0, rect.center().y - g2.size().y / 2.0),
+                g2,
+                p.text2,
+            );
+        } else {
+            let gw = painter.layout(
+                text,
+                FontId::new(14.0, semibold()),
+                if active { p.accent } else { p.text },
+                wrap_w,
+            );
+            let pos = egui::pos2(
+                rect.center().x - gw.size().x / 2.0,
+                rect.center().y - gw.size().y / 2.0,
+            );
+            painter.galley(pos, gw, p.text);
+        }
     } else {
         let c = rect.center();
+        let g_title = painter.layout(
+            title.to_string(),
+            FontId::new(16.0, semibold()),
+            p.text,
+            wrap_w,
+        );
+        let g_sub = painter.layout(
+            subtitle.to_string(),
+            FontId::proportional(12.0),
+            p.text2,
+            wrap_w,
+        );
+        let icon_y = (c.y - 26.0).max(rect.top() + 30.0);
         painter.circle_filled(
-            c - Vec2::new(0.0, 26.0),
-            24.0,
+            egui::pos2(c.x, icon_y),
+            22.0,
             p.accent.gamma_multiply(if p.dark { 0.2 } else { 0.12 }),
         );
         painter.text(
-            c - Vec2::new(0.0, 26.0),
+            egui::pos2(c.x, icon_y),
             egui::Align2::CENTER_CENTER,
             I_UPLOAD,
-            FontId::proportional(22.0),
+            FontId::proportional(20.0),
             p.accent,
         );
-        painter.text(
-            c + Vec2::new(0.0, 16.0),
-            egui::Align2::CENTER_CENTER,
-            title,
-            FontId::new(16.0, semibold()),
+        let title_y = icon_y + 28.0;
+        painter.galley(
+            egui::pos2(c.x - g_title.size().x / 2.0, title_y),
+            g_title.clone(),
             p.text,
         );
-        painter.text(
-            c + Vec2::new(0.0, 38.0),
-            egui::Align2::CENTER_CENTER,
-            subtitle,
-            FontId::proportional(12.0),
+        painter.galley(
+            egui::pos2(c.x - g_sub.size().x / 2.0, title_y + g_title.size().y + 4.0),
+            g_sub,
             p.text2,
         );
     }
@@ -431,13 +451,8 @@ pub fn group(ui: &mut egui::Ui, text: &str) {
 /// Full-width filled accent button (the inspector's main action).
 pub fn action_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> bool {
     let p = Palette::current(ui);
-    let fill = if enabled {
-        p.accent
-    } else {
-        p.accent.gamma_multiply(0.4)
-    };
     let btn = egui::Button::new(strong(text).color(p.on_accent))
-        .fill(fill)
+        .fill(p.accent)
         .stroke(Stroke::NONE)
         .corner_radius(4.0)
         .min_size(Vec2::new(ui.available_width(), 38.0));

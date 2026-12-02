@@ -1,6 +1,6 @@
 //! The media bin: imported clips, each with its own playhead and In/Out range.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Align2, FontId, Rect, Sense, Stroke, StrokeKind, Vec2, pos2};
 
@@ -69,12 +69,21 @@ impl Clip {
         self.playhead = t.clamp(0.0, self.duration().max(0.0));
     }
 
+    pub fn reload(&mut self, ctx: &egui::Context) {
+        if let Some(p) = self.path().cloned() {
+            self.ready = false;
+            self.src.set(p, ctx);
+        }
+    }
+
     pub fn set_in(&mut self, t: f64) {
         self.range_in = t.clamp(0.0, (self.range_out - 0.1).max(0.0));
     }
 
     pub fn set_out(&mut self, t: f64) {
-        self.range_out = t.clamp(self.range_in + 0.1, self.duration().max(0.1));
+        let dur = self.duration().max(0.0);
+        let min_gap = 0.1f64.min(dur);
+        self.range_out = t.clamp((self.range_in + min_gap).min(dur), dur);
     }
 
     pub fn clear_range(&mut self) {
@@ -89,26 +98,60 @@ impl Clip {
 }
 
 #[derive(Default)]
+pub struct BinEvent {
+    pub selection_changed: bool,
+    pub removed: Option<PathBuf>,
+    pub reloaded: Vec<PathBuf>,
+}
+
+#[derive(Default)]
 pub struct Bin {
     pub clips: Vec<Clip>,
     pub selected: usize,
 }
 
 impl Bin {
-    /// Import files (skipping ones already in the bin) and select the first new one.
-    pub fn import(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
-        let mut first_new = None;
+    /// Import files (re-probing any already in the bin) and select the first one.
+    /// Returns `(selection_changed, reloaded_paths)`.
+    pub fn import(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) -> (bool, Vec<PathBuf>) {
+        let prev = self.selected().and_then(|c| c.path().cloned());
+        let mut first_idx = None;
+        let mut reloaded = Vec::new();
         for p in paths {
             if let Some(i) = self.clips.iter().position(|c| c.path() == Some(&p)) {
-                first_new.get_or_insert(i);
+                self.clips[i].reload(ctx);
+                reloaded.push(p);
+                first_idx.get_or_insert(i);
                 continue;
             }
             self.clips.push(Clip::new(p, ctx));
-            first_new.get_or_insert(self.clips.len() - 1);
+            first_idx.get_or_insert(self.clips.len() - 1);
         }
-        if let Some(i) = first_new {
+        if let Some(i) = first_idx {
             self.selected = i;
         }
+        let next = self.selected().and_then(|c| c.path().cloned());
+        (prev != next, reloaded)
+    }
+
+    pub fn reload_failed(&mut self, ctx: &egui::Context) {
+        for c in &mut self.clips {
+            if c.src.error.is_some() {
+                c.reload(ctx);
+            }
+        }
+    }
+
+    pub fn reload_path(&mut self, path: &Path, ctx: &egui::Context) -> bool {
+        if let Some(c) = self
+            .clips
+            .iter_mut()
+            .find(|c| c.path().map(|p| p.as_path()) == Some(path))
+        {
+            c.reload(ctx);
+            return true;
+        }
+        false
     }
 
     pub fn selected(&self) -> Option<&Clip> {
@@ -128,16 +171,18 @@ impl Bin {
         }
     }
 
-    /// The bin panel. Returns true when the selection changed.
-    pub fn ui(&mut self, ui: &mut egui::Ui, frames: &mut Frames) -> bool {
+    /// The bin panel.
+    pub fn ui(&mut self, ui: &mut egui::Ui, frames: &mut Frames) -> BinEvent {
+        let mut ev = BinEvent::default();
         let p = Palette::current(ui);
-        let before = self.selected;
+        let before = self.selected().and_then(|c| c.path().cloned());
         ui.horizontal(|ui| {
             ui.label(strong("Media").size(15.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, true, I_ADD, "Import media…") {
                     let files = pick_files("Videos and audio", &media_ext());
-                    self.import(files, ui.ctx());
+                    let (_, reloaded) = self.import(files, ui.ctx());
+                    ev.reloaded.extend(reloaded);
                 }
             });
         });
@@ -145,9 +190,12 @@ impl Bin {
         if self.clips.is_empty() {
             if drop_zone(ui, 120.0, "Import media", "or drop files here") {
                 let files = pick_files("Videos and audio", &media_ext());
-                self.import(files, ui.ctx());
+                let (_, reloaded) = self.import(files, ui.ctx());
+                ev.reloaded.extend(reloaded);
             }
-            return false;
+            let after = self.selected().and_then(|c| c.path().cloned());
+            ev.selection_changed = before != after;
+            return ev;
         }
 
         enum Act {
@@ -190,24 +238,37 @@ impl Bin {
                         Some(info) if info.has_video() => {
                             frames.paint(ui, &path, clip.src.poster_time(), 192, thumb);
                         }
-                        _ => {
-                            let icon = if clip.src.error.is_some() {
-                                I_ERROR
-                            } else {
-                                I_AUDIO
-                            };
+                        Some(_) => {
                             ui.painter().text(
                                 thumb.center(),
                                 Align2::CENTER_CENTER,
-                                icon,
+                                I_AUDIO,
                                 FontId::proportional(20.0),
                                 p.accent,
+                            );
+                        }
+                        None if clip.src.error.is_some() => {
+                            ui.painter().text(
+                                thumb.center(),
+                                Align2::CENTER_CENTER,
+                                I_ERROR,
+                                FontId::proportional(20.0),
+                                p.error,
+                            );
+                        }
+                        None => {
+                            ui.painter().text(
+                                thumb.center(),
+                                Align2::CENTER_CENTER,
+                                "…",
+                                FontId::proportional(18.0),
+                                p.text2,
                             );
                         }
                     }
                     let painter = ui.painter();
                     let x = thumb.right() + 10.0;
-                    let text_w = rect.right() - x - 6.0;
+                    let text_w = (rect.right() - x - 6.0).max(20.0);
                     let name = painter.layout(
                         file_name(&path),
                         FontId::new(13.0, semibold()),
@@ -226,23 +287,28 @@ impl Bin {
                         (Some(i), _) => match &i.video {
                             Some(v) => {
                                 let (w, h) = v.display_size();
-                                format!("{}     {w}×{h}", fmt_time(i.duration, false))
+                                format!("{} · {w}×{h}", fmt_time(i.duration, false))
                             }
-                            None => format!("{}     Audio", fmt_time(i.duration, false)),
+                            None => format!("{} · Audio", fmt_time(i.duration, false)),
                         },
                         (None, None) => "Reading…".into(),
                     };
-                    painter.text(
-                        pos2(x, rect.top() + 12.0 + name_h),
-                        Align2::LEFT_TOP,
-                        detail,
-                        FontId::proportional(11.5),
-                        if clip.src.error.is_some() {
-                            p.error
-                        } else {
-                            p.text2
-                        },
-                    );
+                    painter
+                        .with_clip_rect(Rect::from_min_max(
+                            pos2(x, rect.top() + 10.0 + name_h),
+                            pos2(rect.right() - 6.0, rect.bottom() - 4.0),
+                        ))
+                        .text(
+                            pos2(x, rect.top() + 12.0 + name_h),
+                            Align2::LEFT_TOP,
+                            detail,
+                            FontId::proportional(11.5),
+                            if clip.src.error.is_some() {
+                                p.error
+                            } else {
+                                p.text2
+                            },
+                        );
                     if resp.clicked() {
                         self.selected = i;
                     }
@@ -280,7 +346,8 @@ impl Bin {
 
         match act {
             Some(Act::Remove(i)) => {
-                self.clips.remove(i);
+                let removed_clip = self.clips.remove(i);
+                ev.removed = removed_clip.path().cloned();
                 if self.selected > i || self.selected >= self.clips.len() {
                     self.selected = self.selected.saturating_sub(1);
                 }
@@ -301,6 +368,8 @@ impl Bin {
             }
             None => {}
         }
-        self.selected != before
+        let after = self.selected().and_then(|c| c.path().cloned());
+        ev.selection_changed = before != after;
+        ev
     }
 }
